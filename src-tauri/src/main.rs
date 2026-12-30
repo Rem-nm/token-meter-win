@@ -12,11 +12,11 @@ use std::{
     fs,
     path::PathBuf,
     sync::{mpsc, Arc, Mutex, RwLock},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tauri::{AppHandle, Emitter, Manager, WindowEvent};
 use tokenmeter_core::{
-    live_rate, save_json, summary, watch_roots, Bucket, Provider, RootHit, State,
+    live_rate, save_json, summary, watch_roots, Bucket, EnvDirs, Provider, RootHit, State,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -30,6 +30,7 @@ struct Runtime {
     config: Mutex<Config>,
     rows: RwLock<Arc<Vec<Bucket>>>,
     status: Mutex<Status>,
+    watched_roots: Mutex<Vec<PathBuf>>,
     tx: mpsc::Sender<ScanMode>,
     moved: mpsc::Sender<()>,
     rewatch: mpsc::Sender<()>,
@@ -49,7 +50,20 @@ struct Status {
     rate_updated: String,
     scan_summary: String,
     scan_roots: Vec<RootHit>,
+    #[serde(skip)]
+    scan_error: String,
+    #[serde(skip)]
+    sync_error: String,
     error: String,
+}
+impl Status {
+    fn recompute_error(&mut self) {
+        self.error = if !self.scan_error.is_empty() {
+            self.scan_error.clone()
+        } else {
+            self.sync_error.clone()
+        };
+    }
 }
 fn notify(app: &AppHandle, reload: bool) {
     let _ = app.emit("changed", reload);
@@ -85,13 +99,17 @@ fn tooltip(app: &AppHandle, metrics: &Value) {
     }
 }
 
-fn fetch_and_apply_rate(app: &AppHandle) -> Result<(f64, String)> {
+fn fetch_and_apply_rate(app: &AppHandle, manual: bool) -> Result<(f64, String)> {
     let (rate, source) = live_rate()?;
     let rt = app.state::<Runtime>();
-    let mut cfg = rt.config.lock().unwrap();
-    cfg.rate = rate;
-    save_json(&rt.dir.join("config.json"), &*cfg)?;
-    drop(cfg);
+    {
+        let mut cfg = rt.config.lock().unwrap();
+        if !manual && !cfg.auto_rate {
+            return Ok((cfg.rate, String::new()));
+        }
+        cfg.rate = rate;
+        save_json(&rt.dir.join("config.json"), &*cfg)?;
+    }
     {
         let mut s = rt.status.lock().unwrap();
         s.rate_source = source.clone();
@@ -105,7 +123,7 @@ fn fetch_and_apply_rate(app: &AppHandle) -> Result<(f64, String)> {
     Ok((rate, source))
 }
 
-fn scan_dirs(app: &AppHandle, cfg: &Config) -> Result<(PathBuf, PathBuf, Vec<PathBuf>)> {
+fn scan_dirs(app: &AppHandle, cfg: &Config) -> Result<(PathBuf, PathBuf, EnvDirs, Vec<PathBuf>)> {
     let home = app.path().home_dir()?;
     let roaming = std::env::var_os("APPDATA")
         .map(PathBuf::from)
@@ -115,87 +133,141 @@ fn scan_dirs(app: &AppHandle, cfg: &Config) -> Result<(PathBuf, PathBuf, Vec<Pat
     } else {
         vec![PathBuf::from(cfg.extra_codex_dir.trim())]
     };
-    Ok((home, roaming, extra))
+    Ok((home, roaming, EnvDirs::from_env(), extra))
 }
 
-fn collect(app: &AppHandle, mode: ScanMode) -> Result<()> {
+fn reconcile_watch_roots(app: &AppHandle, home: &PathBuf, roaming: &PathBuf, env: &EnvDirs, extra: &[PathBuf]) {
+    let current = watch_roots(home, roaming, env, extra);
+    let rt = app.state::<Runtime>();
+    let mut prev = rt.watched_roots.lock().unwrap();
+    if *prev != current {
+        *prev = current;
+        let _ = rt.rewatch.send(());
+    }
+}
+
+fn collect(app: &AppHandle, mode: ScanMode) {
     let rt = app.state::<Runtime>();
     let cfg = rt.cfg();
-    let (home, roaming, extra) = scan_dirs(app, &cfg)?;
-    let full = matches!(mode, ScanMode::Sync { full: true });
-    let path = rt.dir.join("state.json");
-    let mut state = State::load(&path).context("无法读取扫描状态")?;
-    if rt.rows.read().unwrap().is_empty() {
-        let cached = state.totals()?;
-        if !cached.is_empty() {
-            *rt.rows.write().unwrap() = Arc::new(cached);
-            notify(app, true);
+    let scan_result: Result<(State, PathBuf, Value, usize, String)> = (|| {
+        let (home, roaming, env_dirs, extra) = scan_dirs(app, &cfg)?;
+        let full = matches!(mode, ScanMode::Sync { full: true });
+        let path = rt.dir.join("state.json");
+        let mut state = State::load(&path).context("无法读取扫描状态")?;
+        if rt.rows.read().unwrap().is_empty() {
+            let cached = state.totals()?;
+            if !cached.is_empty() {
+                *rt.rows.write().unwrap() = Arc::new(cached);
+                notify(app, true);
+            }
         }
-    }
-    let report = state
-        .scan_resilient(&home, &roaming, &extra, full)
-        .context("日志读取失败，将在下次扫描重试")?;
-    let mut scan_summary = format!(
-        "Antigravity {} · Codex {} · Claude Code {} · DSH {}",
-        report
-            .discovered
-            .get(&Provider::Antigravity)
-            .copied()
-            .unwrap_or(0),
-        report.discovered.get(&Provider::Codex).copied().unwrap_or(0),
-        report
-            .discovered
-            .get(&Provider::ClaudeCode)
-            .copied()
-            .unwrap_or(0),
-        report.discovered.get(&Provider::Dsh).copied().unwrap_or(0),
-    );
-    if !report.skipped.is_empty() {
-        scan_summary.push_str(&format!(" · 跳过 {} 个写入中/异常文件", report.skipped.len()));
-    }
-    let rows = report.rows;
-    let metrics = summary(&rows, "24h", &cfg.env, "all", Utc::now())?["budget_metrics"].clone();
-    let count = rows.len();
-    *rt.rows.write().unwrap() = Arc::new(rows);
-    {
-        let mut s = rt.status.lock().unwrap();
-        s.last_scan = clock();
-        s.scan_summary = scan_summary.clone();
-        s.scan_roots = report.roots;
-    }
-    tooltip(app, &metrics);
-    notify(app, true);
-    save_json(&path, &state).context("无法保存扫描状态")?;
+        let report = state
+            .scan_resilient(&home, &roaming, &env_dirs, &extra, full)
+            .context("日志读取失败，将在下次扫描重试")?;
+        reconcile_watch_roots(app, &home, &roaming, &env_dirs, &extra);
+        let mut scan_summary = format!(
+            "Antigravity {} · Codex {} · Claude Code {} · DSH {}",
+            report
+                .discovered
+                .get(&Provider::Antigravity)
+                .copied()
+                .unwrap_or(0),
+            report.discovered.get(&Provider::Codex).copied().unwrap_or(0),
+            report
+                .discovered
+                .get(&Provider::ClaudeCode)
+                .copied()
+                .unwrap_or(0),
+            report.discovered.get(&Provider::Dsh).copied().unwrap_or(0),
+        );
+        if !report.skipped.is_empty() {
+            scan_summary.push_str(&format!(
+                " · 跳过 {} 个写入中/异常项",
+                report.skipped.len()
+            ));
+        }
+        let rows = report.rows;
+        let metrics =
+            summary(&rows, "24h", &cfg.env, "all", Utc::now())?["budget_metrics"].clone();
+        let count = rows.len();
+        *rt.rows.write().unwrap() = Arc::new(rows);
+        {
+            let mut s = rt.status.lock().unwrap();
+            s.last_scan = clock();
+            s.scan_summary = scan_summary.clone();
+            s.scan_roots = report.roots;
+            s.scan_error.clear();
+            if cfg.server.is_empty() {
+                s.sync_error.clear();
+            }
+            s.recompute_error();
+        }
+        tooltip(app, &metrics);
+        notify(app, true);
+        save_json(&path, &state).context("无法保存扫描状态")?;
+        Ok((state, path, metrics, count, scan_summary))
+    })();
+
+    let (mut state, path, metrics, count, scan_summary) = match scan_result {
+        Ok(v) => v,
+        Err(e) => {
+            let msg = e.to_string();
+            log(app, msg.clone());
+            let mut s = rt.status.lock().unwrap();
+            s.scan_error = msg;
+            s.recompute_error();
+            return;
+        }
+    };
+
     if matches!(mode, ScanMode::LocalOnly) {
-        return Ok(());
+        return;
     }
+
     if cfg.server.is_empty() {
         log(
             app,
             format!("本机扫描完成 · {count} 个小时分组（{scan_summary}）"),
         );
-    } else {
-        let remote = config::remote(&cfg.server, "")?;
-        let n = state.upload(&path, &cfg.server, &cfg.env, full, |body, n| {
-            remote.ingest(body, n)
-        })?;
-        rt.status.lock().unwrap().last_sync = clock();
-        tooltip(app, &metrics);
-        log(
-            app,
-            format!("同步完成 · 更新 {n} 个分组（{scan_summary}）"),
-        );
+        return;
     }
-    Ok(())
+
+    let full = matches!(mode, ScanMode::Sync { full: true });
+    let sync_result: Result<usize> = (|| {
+        let remote = config::remote(&cfg.server, "")?;
+        state.upload(&path, &cfg.server, &cfg.env, full, |body, n| {
+            remote.ingest(body, n)
+        })
+    })();
+    match sync_result {
+        Ok(n) => {
+            {
+                let mut s = rt.status.lock().unwrap();
+                s.last_sync = clock();
+                s.sync_error.clear();
+                s.recompute_error();
+            }
+            tooltip(app, &metrics);
+            log(
+                app,
+                format!("同步完成 · 更新 {n} 个分组（{scan_summary}）"),
+            );
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            log(app, msg.clone());
+            let mut s = rt.status.lock().unwrap();
+            s.sync_error = msg;
+            s.recompute_error();
+        }
+    }
 }
 
 fn watch_loop(app: AppHandle, rewatch: mpsc::Receiver<()>) {
     loop {
         let cfg = app.state::<Runtime>().cfg();
-        let Ok((home, roaming, extra)) = scan_dirs(&app, &cfg) else {
-            if rewatch.recv_timeout(Duration::from_secs(60)).is_err() {
-                continue;
-            }
+        let Ok((home, roaming, env_dirs, extra)) = scan_dirs(&app, &cfg) else {
+            let _ = rewatch.recv_timeout(Duration::from_secs(60));
             continue;
         };
         let (ev_tx, ev_rx) = mpsc::channel();
@@ -216,20 +288,23 @@ fn watch_loop(app: AppHandle, rewatch: mpsc::Receiver<()>) {
             let _ = rewatch.recv_timeout(Duration::from_secs(300));
             continue;
         };
-        let mut dirs = watch_roots(&home, &roaming, &extra);
-        // Also watch base parent dirs so newly created sessions folders are detected immediately.
+        let roots = watch_roots(&home, &roaming, &env_dirs, &extra);
+        let mut registered = vec![];
+        for dir in &roots {
+            if watcher.watch(dir, RecursiveMode::Recursive).is_ok() {
+                registered.push(dir.clone());
+            }
+        }
+        *app.state::<Runtime>().watched_roots.lock().unwrap() = registered;
         for base in [
             home.join(".codex"),
             home.join(".claude"),
             home.join(".dsh"),
             home.join(".gemini/antigravity-cli/brain"),
         ] {
-            if base.is_dir() && !dirs.contains(&base) {
-                dirs.push(base);
+            if base.is_dir() && !roots.contains(&base) {
+                let _ = watcher.watch(&base, RecursiveMode::Recursive);
             }
-        }
-        for dir in &dirs {
-            let _ = watcher.watch(dir, RecursiveMode::Recursive);
         }
         loop {
             if rewatch.try_recv().is_ok() {
@@ -238,7 +313,6 @@ fn watch_loop(app: AppHandle, rewatch: mpsc::Receiver<()>) {
             }
             match ev_rx.recv_timeout(Duration::from_secs(3)) {
                 Ok(()) => {
-                    // Debounce rapid writes for 2 seconds before fast local scan.
                     while ev_rx.recv_timeout(Duration::from_secs(2)).is_ok() {}
                     enqueue(&app, ScanMode::LocalOnly);
                 }
@@ -259,24 +333,29 @@ fn merge_mode(a: ScanMode, b: ScanMode) -> ScanMode {
     }
 }
 
+fn sync_interval(rt: &Runtime) -> Duration {
+    Duration::from_secs(rt.cfg().minutes.clamp(1, 1440) * 60)
+}
+
 fn worker(app: AppHandle, rx: mpsc::Receiver<ScanMode>) {
     let rt = app.state::<Runtime>();
     let mut mode = ScanMode::Sync { full: false };
+    let mut next_sync = Instant::now();
     loop {
+        if Instant::now() >= next_sync {
+            mode = merge_mode(mode, ScanMode::Sync { full: false });
+        }
+        let ran_sync = matches!(mode, ScanMode::Sync { .. });
         rt.status.lock().unwrap().busy = true;
         notify(&app, false);
-        let result = collect(&app, mode);
-        let error = result.err().map(|e| e.to_string()).unwrap_or_default();
-        if !error.is_empty() {
-            log(&app, error.clone());
-        }
-        {
-            let mut s = rt.status.lock().unwrap();
-            s.busy = false;
-            s.error = error;
-        }
+        collect(&app, mode);
+        rt.status.lock().unwrap().busy = false;
         notify(&app, true);
-        let next = match rx.recv_timeout(Duration::from_secs(rt.cfg().minutes.clamp(1, 1440) * 60)) {
+        if ran_sync {
+            next_sync = Instant::now() + sync_interval(&rt);
+        }
+        let wait = next_sync.saturating_duration_since(Instant::now());
+        let next = match rx.recv_timeout(wait) {
             Ok(request) => request,
             Err(mpsc::RecvTimeoutError::Timeout) => ScanMode::Sync { full: false },
             Err(_) => return,
@@ -347,7 +426,14 @@ async fn configure(app: AppHandle, config: Config, token: String) -> Result<(), 
             || !token.is_empty();
         let rewatch_needed = previous.extra_codex_dir != config.extra_codex_dir;
         let turned_auto_rate = !previous.auto_rate && config.auto_rate;
+        let cleared_server = config.server.is_empty();
         config::save(&app, config, &token)?;
+        if cleared_server {
+            let rt = app.state::<Runtime>();
+            let mut s = rt.status.lock().unwrap();
+            s.sync_error.clear();
+            s.recompute_error();
+        }
         if rewatch_needed {
             let _ = app.state::<Runtime>().rewatch.send(());
         }
@@ -357,7 +443,7 @@ async fn configure(app: AppHandle, config: Config, token: String) -> Result<(), 
         if turned_auto_rate {
             let handle = app.clone();
             std::thread::spawn(move || {
-                let _ = fetch_and_apply_rate(&handle);
+                let _ = fetch_and_apply_rate(&handle, false);
             });
         }
         Ok(())
@@ -367,7 +453,7 @@ async fn configure(app: AppHandle, config: Config, token: String) -> Result<(), 
 #[tauri::command]
 async fn refresh_rate(app: AppHandle) -> Result<Value, String> {
     blocking(move || {
-        let (rate, source) = fetch_and_apply_rate(&app)?;
+        let (rate, source) = fetch_and_apply_rate(&app, true)?;
         Ok(json!({ "rate": rate, "source": source }))
     })
     .await
@@ -441,6 +527,7 @@ fn main() {
                 config: Mutex::new(cfg.clone()),
                 rows: Default::default(),
                 status: Default::default(),
+                watched_roots: Default::default(),
                 tx,
             });
             let handle = app.handle();
@@ -463,7 +550,7 @@ fn main() {
             let rate_app = handle.clone();
             std::thread::spawn(move || loop {
                 if rate_app.state::<Runtime>().cfg().auto_rate {
-                    let _ = fetch_and_apply_rate(&rate_app);
+                    let _ = fetch_and_apply_rate(&rate_app, false);
                 }
                 std::thread::sleep(Duration::from_secs(6 * 3600));
             });

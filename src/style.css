@@ -318,6 +318,16 @@ body,
 .mini-body {
   padding: 10px 13px 11px;
 }
+.mini-tag {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #d93838;
+  background: rgba(226, 69, 69, 0.12);
+  padding: 2px 6px;
+  border-radius: 6px;
+  cursor: pointer;
+  white-space: nowrap;
+}
 .mini-body strong {
   font-size: 26px;
   line-height: 1.05;

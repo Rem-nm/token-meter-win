@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   BadgeDollarSign,
@@ -34,10 +34,21 @@ export function Settings({
   const [token, setToken] = useState(""),
     [msg, message] = useState(""),
     [waiting, setWaiting] = useState(false);
+  const committedRef = useRef(info.config);
+  const quickQueue = useRef(Promise.resolve());
+  useEffect(() => {
+    committedRef.current = info.config;
+  }, [info.config]);
   const cfg = { ...info.config, ...draft };
   const set = (v: Partial<Config>) => setDraft((old) => ({ ...old, ...v }));
   const b = s.budget_metrics;
   const factor = cfg.currency === "USD" ? 1 : fmt.factor;
+
+  function enqueueSave(fn: () => Promise<void>) {
+    const p = quickQueue.current.then(fn, fn);
+    quickQueue.current = p.catch(() => {});
+    return p;
+  }
 
   async function submit(test: boolean) {
     message("");
@@ -48,18 +59,28 @@ export function Settings({
         await invoke("test_connection", { server: cfg.server.trim(), token });
         message("连接成功，已验证授权与 24 小时用量");
       } else {
-        await save(
-          {
-            ...cfg,
-            server: cfg.server.trim(),
-            env: cfg.env.trim(),
-            extra_codex_dir: cfg.extra_codex_dir.trim(),
-          },
-          token,
-        );
-        setDraft({});
-        setToken("");
-        message("设置已保存");
+        const snapDraft = { ...draft };
+        const snapToken = token;
+        await enqueueSave(async () => {
+          const merged = { ...committedRef.current, ...snapDraft };
+          const nextCfg = {
+            ...merged,
+            server: merged.server.trim(),
+            env: merged.env.trim(),
+            extra_codex_dir: merged.extra_codex_dir.trim(),
+          };
+          await save(nextCfg, snapToken);
+          committedRef.current = nextCfg;
+          setDraft((old) => {
+            const next = { ...old };
+            for (const k of Object.keys(snapDraft) as (keyof Config)[]) {
+              if (next[k] === snapDraft[k]) delete next[k];
+            }
+            return next;
+          });
+          setToken("");
+          message("设置已保存");
+        });
       }
     } catch (e) {
       message(String(e));
@@ -68,12 +89,23 @@ export function Settings({
     }
   }
 
-  async function quickSave(patch: Partial<Config>) {
-    try {
-      await save({ ...info.config, ...draft, ...patch });
-    } catch (e) {
-      message(String(e));
-    }
+  function quickSave(patch: Partial<Config>) {
+    enqueueSave(async () => {
+      const nextCfg = { ...committedRef.current, ...patch };
+      try {
+        await save(nextCfg);
+        committedRef.current = nextCfg;
+        setDraft((old) => {
+          const next = { ...old };
+          for (const k of Object.keys(patch) as (keyof Config)[]) {
+            if (next[k] === patch[k]) delete next[k];
+          }
+          return next;
+        });
+      } catch (e) {
+        message(String(e));
+      }
+    });
   }
 
   return (

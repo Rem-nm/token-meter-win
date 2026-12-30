@@ -4,8 +4,8 @@ mod remote;
 mod state;
 mod summary;
 pub use collect::{
-    discover, discover_with_diagnostics, discover_with_extra, parse, watch_roots, Provider,
-    RootHit,
+    discover, discover_with_diagnostics, discover_with_extra, parse, watch_roots, Discovery,
+    EnvDirs, Provider, RootHit,
 };
 pub use remote::{batches, endpoint, live_rate, live_rate_from, Remote, MAX_BATCH, MAX_BODY};
 pub use state::{save_json, ScanReport, State};

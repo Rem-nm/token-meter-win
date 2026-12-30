@@ -18,11 +18,15 @@ pub fn save_json(path: &Path, value: &impl Serialize) -> Result<()> {
     Ok(())
 }
 
+const PARSER_VERSION: u32 = 2;
+
 #[derive(Clone, Serialize, Deserialize)]
 struct Snapshot {
     mtime_ns: u128,
     size: u64,
     provider: Provider,
+    #[serde(default)]
+    parser_version: u32,
     rows: Vec<Bucket>,
 }
 fn stamp(path: &Path) -> Result<(u128, u64)> {
@@ -73,14 +77,24 @@ impl State {
         Ok(buckets(totals))
     }
     pub fn scan(&mut self, home: &Path, appdata: &Path, full: bool) -> Result<Vec<Bucket>> {
+        self.scan_with_env(home, appdata, &EnvDirs::from_env(), full)
+    }
+
+    pub fn scan_with_env(
+        &mut self,
+        home: &Path,
+        appdata: &Path,
+        env: &EnvDirs,
+        full: bool,
+    ) -> Result<Vec<Bucket>> {
         let mut next = BTreeMap::new();
-        for (path, provider) in discover(home, appdata)? {
+        for (path, provider) in discover_with_extra(home, appdata, env, &[])? {
             let (mtime_ns, size) = stamp(&path)?;
-            if let Some(old) = self
-                .files
-                .get(&path)
-                .filter(|s| !full && (s.mtime_ns, s.size, s.provider) == (mtime_ns, size, provider))
-            {
+            if let Some(old) = self.files.get(&path).filter(|s| {
+                !full
+                    && s.parser_version == PARSER_VERSION
+                    && (s.mtime_ns, s.size, s.provider) == (mtime_ns, size, provider)
+            }) {
                 next.insert(path, old.clone());
                 continue;
             }
@@ -95,6 +109,7 @@ impl State {
                     mtime_ns,
                     size,
                     provider,
+                    parser_version: PARSER_VERSION,
                     rows,
                 },
             );
@@ -103,23 +118,25 @@ impl State {
         self.totals().inspect_err(|_| self.files = old)
     }
 
-    /// Per-file resilient scan: if a single file is locked or mid-write on Windows,
-    /// keep its previous snapshot instead of failing the entire scan.
+    /// Per-file resilient scan: if a single file or directory is locked, mid-write,
+    /// or temporarily inaccessible (e.g. disconnected WSL UNC path), keep prior snapshots
+    /// instead of emitting false zero-deletions or blocking healthy files.
     pub fn scan_resilient(
         &mut self,
         home: &Path,
         appdata: &Path,
+        env: &EnvDirs,
         extra_codex: &[PathBuf],
         full: bool,
     ) -> Result<ScanReport> {
         let mut next = BTreeMap::new();
         let mut discovered = BTreeMap::new();
         let mut skipped = vec![];
-        let (found, roots) = discover_with_diagnostics(home, appdata, extra_codex)?;
-        for (path, provider) in found {
-            *discovered.entry(provider).or_insert(0) += 1;
-            let Ok((mtime_ns, size)) = stamp(&path) else {
-                if let Some(old) = self.files.get(&path) {
+        let discovery = discover_with_diagnostics(home, appdata, env, extra_codex)?;
+        for (path, provider) in &discovery.files {
+            *discovered.entry(*provider).or_insert(0) += 1;
+            let Ok((mtime_ns, size)) = stamp(path) else {
+                if let Some(old) = self.files.get(path) {
                     next.insert(path.clone(), old.clone());
                 }
                 skipped.push(
@@ -130,17 +147,17 @@ impl State {
                 );
                 continue;
             };
-            if let Some(old) = self
-                .files
-                .get(&path)
-                .filter(|s| !full && (s.mtime_ns, s.size, s.provider) == (mtime_ns, size, provider))
-            {
-                next.insert(path, old.clone());
+            if let Some(old) = self.files.get(path).filter(|s| {
+                !full
+                    && s.parser_version == PARSER_VERSION
+                    && (s.mtime_ns, s.size, s.provider) == (mtime_ns, size, *provider)
+            }) {
+                next.insert(path.clone(), old.clone());
                 continue;
             }
-            let parsed = parse(&path, provider).and_then(|rows| {
+            let parsed = parse(path, *provider).and_then(|rows| {
                 ensure!(
-                    stamp(&path)? == (mtime_ns, size),
+                    stamp(path)? == (mtime_ns, size),
                     "日志正在写入，请稍后重试"
                 );
                 Ok(rows)
@@ -148,21 +165,43 @@ impl State {
             match parsed {
                 Ok(rows) => {
                     next.insert(
-                        path,
+                        path.clone(),
                         Snapshot {
                             mtime_ns,
                             size,
-                            provider,
+                            provider: *provider,
+                            parser_version: PARSER_VERSION,
                             rows,
                         },
                     );
                 }
                 Err(_) => {
-                    if let Some(old) = self.files.get(&path) {
+                    if let Some(old) = self.files.get(path) {
                         next.insert(path.clone(), old.clone());
                     }
                     skipped.push(
                         path.file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("unknown")
+                            .to_owned(),
+                    );
+                }
+            }
+        }
+        // Retain prior snapshots under directories that failed traversal/access so
+        // transient mount/permission issues never send zero-replacement deletions.
+        if !discovery.failed_prefixes.is_empty() {
+            for (old_path, old_snap) in &self.files {
+                if !next.contains_key(old_path)
+                    && discovery
+                        .failed_prefixes
+                        .iter()
+                        .any(|prefix| old_path.starts_with(prefix))
+                {
+                    next.insert(old_path.clone(), old_snap.clone());
+                    skipped.push(
+                        old_path
+                            .file_name()
                             .and_then(|s| s.to_str())
                             .unwrap_or("unknown")
                             .to_owned(),
@@ -175,7 +214,7 @@ impl State {
         Ok(ScanReport {
             rows,
             discovered,
-            roots,
+            roots: discovery.roots,
             skipped,
         })
     }

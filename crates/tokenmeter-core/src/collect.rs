@@ -64,6 +64,24 @@ fn is_electron_cache(name: &str) -> bool {
     )
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct EnvDirs {
+    pub codex_home: Option<PathBuf>,
+    pub local_appdata: Option<PathBuf>,
+    pub claude_config_dir: Option<PathBuf>,
+}
+
+impl EnvDirs {
+    pub fn from_env() -> Self {
+        let var = |k| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+        Self {
+            codex_home: var("CODEX_HOME"),
+            local_appdata: var("LOCALAPPDATA"),
+            claude_config_dir: var("CLAUDE_CONFIG_DIR"),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RootHit {
     pub path: String,
@@ -71,12 +89,21 @@ pub struct RootHit {
     pub files: usize,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct Discovery {
+    pub files: BTreeMap<PathBuf, Provider>,
+    pub roots: Vec<RootHit>,
+    pub failed_prefixes: Vec<PathBuf>,
+}
+
 fn candidate_roots(
     home: &Path,
     appdata: &Path,
+    env: &EnvDirs,
     extra_codex: &[PathBuf],
-) -> Vec<(PathBuf, Provider, bool)> {
+) -> (Vec<(PathBuf, Provider, bool)>, Vec<PathBuf>) {
     use Provider::*;
+    let mut failed_prefixes = vec![];
     let mut roots: Vec<(PathBuf, Provider, bool)> = vec![
         (home.join(".gemini/antigravity-cli/brain"), Antigravity, false),
         (home.join(".gemini/antigravity/brain"), Antigravity, false),
@@ -88,16 +115,14 @@ fn candidate_roots(
         (home.join(".claude/projects"), ClaudeCode, false),
         (home.join(".dsh/sessions"), Dsh, false),
     ];
-    if let Some(codex_home) = std::env::var_os("CODEX_HOME").filter(|v| !v.is_empty()) {
-        let base = PathBuf::from(codex_home);
+    if let Some(base) = &env.codex_home {
         roots.push((base.join("sessions"), Codex, false));
         roots.push((base.join("archived_sessions"), Codex, false));
     }
     let mut local_bases = vec![home.join("AppData/Local")];
-    if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
-        let p = PathBuf::from(local);
-        if !local_bases.contains(&p) {
-            local_bases.push(p);
+    if let Some(p) = &env.local_appdata {
+        if !local_bases.contains(p) {
+            local_bases.push(p.clone());
         }
     }
     for local in local_bases {
@@ -105,53 +130,89 @@ fn candidate_roots(
         roots.push((base.join("sessions"), Codex, false));
         roots.push((base.join("archived_sessions"), Codex, false));
         let packages = local.join("Packages");
-        if let Ok(entries) = fs::read_dir(&packages) {
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-                if name.starts_with("openai.codex") && entry.file_type().is_ok_and(|t| t.is_dir()) {
-                    let pkg = entry.path();
-                    for sub in [
-                        "LocalCache/Local/.codex",
-                        "LocalCache/Roaming/.codex",
-                        "LocalCache/UserProfile/.codex",
-                        "LocalCache/.codex",
-                        "LocalState/.codex",
-                        "LocalState",
-                        "LocalCache/Local/Codex",
-                        "LocalCache/Roaming/Codex",
-                    ] {
-                        let c = pkg.join(sub);
-                        roots.push((c.join("sessions"), Codex, false));
-                        roots.push((c.join("archived_sessions"), Codex, false));
+        match fs::read_dir(&packages) {
+            Ok(entries) => {
+                for entry in entries {
+                    let Ok(entry) = entry else {
+                        failed_prefixes.push(packages.clone());
+                        continue;
+                    };
+                    let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                    if name.starts_with("openai.codex")
+                        && entry.file_type().is_ok_and(|t| t.is_dir())
+                    {
+                        let pkg = entry.path();
+                        for sub in [
+                            "LocalCache/Local/.codex",
+                            "LocalCache/Roaming/.codex",
+                            "LocalCache/UserProfile/.codex",
+                            "LocalCache/.codex",
+                            "LocalState/.codex",
+                            "LocalState",
+                            "LocalCache/Local/Codex",
+                            "LocalCache/Roaming/Codex",
+                        ] {
+                            let c = pkg.join(sub);
+                            roots.push((c.join("sessions"), Codex, false));
+                            roots.push((c.join("archived_sessions"), Codex, false));
+                        }
                     }
                 }
             }
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                failed_prefixes.push(packages);
+            }
+            Err(_) => {}
         }
     }
-    if let Some(claude_home) = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|v| !v.is_empty()) {
-        roots.push((PathBuf::from(claude_home).join("projects"), ClaudeCode, false));
+    if let Some(claude_home) = &env.claude_config_dir {
+        roots.push((claude_home.join("projects"), ClaudeCode, false));
     }
     for dir in extra_codex {
-        let s = dir.join("sessions");
-        let a = dir.join("archived_sessions");
-        if s.is_dir() || a.is_dir() {
-            if s.is_dir() {
-                roots.push((s, Codex, false));
+        match fs::metadata(dir) {
+            Ok(meta) if meta.is_dir() => {
+                let mut found_child = false;
+                for name in ["sessions", "archived_sessions"] {
+                    let child = dir.join(name);
+                    match fs::metadata(&child) {
+                        Ok(m) if m.is_dir() => {
+                            roots.push((child, Codex, false));
+                            found_child = true;
+                        }
+                        Ok(_) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(_) => {
+                            failed_prefixes.push(child);
+                        }
+                    }
+                }
+                if !found_child {
+                    roots.push((dir.clone(), Codex, false));
+                }
             }
-            if a.is_dir() {
-                roots.push((a, Codex, false));
+            Ok(_) => {
+                failed_prefixes.push(dir.clone());
             }
-        } else {
-            roots.push((dir.clone(), Codex, false));
+            Err(_) => {
+                // Whether NotFound (disconnected drive/WSL mount) or PermissionDenied,
+                // keep prior snapshots under an explicitly configured root until it returns.
+                failed_prefixes.push(dir.clone());
+            }
         }
     }
-    roots
+    (roots, failed_prefixes)
 }
 
-pub fn watch_roots(home: &Path, appdata: &Path, extra_codex: &[PathBuf]) -> Vec<PathBuf> {
+pub fn watch_roots(
+    home: &Path,
+    appdata: &Path,
+    env: &EnvDirs,
+    extra_codex: &[PathBuf],
+) -> Vec<PathBuf> {
     let mut out = vec![];
     let mut seen = BTreeSet::new();
-    for (root, _, skip_cache) in candidate_roots(home, appdata, extra_codex) {
+    let (roots, _) = candidate_roots(home, appdata, env, extra_codex);
+    for (root, _, skip_cache) in roots {
         if skip_cache || !root.is_dir() {
             continue;
         }
@@ -164,29 +225,37 @@ pub fn watch_roots(home: &Path, appdata: &Path, extra_codex: &[PathBuf]) -> Vec<
 }
 
 pub fn discover(home: &Path, appdata: &Path) -> Result<BTreeMap<PathBuf, Provider>> {
-    discover_with_extra(home, appdata, &[])
+    discover_with_extra(home, appdata, &EnvDirs::from_env(), &[])
 }
 
 pub fn discover_with_extra(
     home: &Path,
     appdata: &Path,
+    env: &EnvDirs,
     extra_codex: &[PathBuf],
 ) -> Result<BTreeMap<PathBuf, Provider>> {
-    Ok(discover_with_diagnostics(home, appdata, extra_codex)?.0)
+    Ok(discover_with_diagnostics(home, appdata, env, extra_codex)?.files)
 }
 
 pub fn discover_with_diagnostics(
     home: &Path,
     appdata: &Path,
+    env: &EnvDirs,
     extra_codex: &[PathBuf],
-) -> Result<(BTreeMap<PathBuf, Provider>, Vec<RootHit>)> {
+) -> Result<Discovery> {
     use Provider::*;
     let mut files = BTreeMap::new();
     let mut hits = vec![];
     let mut seen_roots = BTreeSet::new();
-    for (root, provider, skip_cache) in candidate_roots(home, appdata, extra_codex) {
-        if !root.try_exists().unwrap_or(false) {
-            continue;
+    let (roots, mut failed_prefixes) = candidate_roots(home, appdata, env, extra_codex);
+    for (root, provider, skip_cache) in roots {
+        match root.try_exists() {
+            Ok(false) => continue,
+            Err(_) => {
+                failed_prefixes.push(root);
+                continue;
+            }
+            Ok(true) => {}
         }
         let key = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
         if !seen_roots.insert((key, provider)) {
@@ -200,8 +269,12 @@ pub fn discover_with_diagnostics(
                 !(skip_cache && e.file_type().is_dir() && is_electron_cache(basename(e.path())))
             });
         for entry in walker {
-            let Ok(entry) = entry else {
-                continue;
+            let entry = match entry {
+                Ok(e) => e,
+                Err(err) => {
+                    failed_prefixes.push(err.path().unwrap_or(&root).to_path_buf());
+                    continue;
+                }
             };
             if !entry.file_type().is_file() {
                 continue;
@@ -229,7 +302,11 @@ pub fn discover_with_diagnostics(
             files: count,
         });
     }
-    Ok((files, hits))
+    Ok(Discovery {
+        files,
+        roots: hits,
+        failed_prefixes,
+    })
 }
 
 fn name<'a>(v: &'a Value, default: &'a str) -> &'a str {

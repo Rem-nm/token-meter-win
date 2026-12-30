@@ -75,7 +75,6 @@ export function Overview({
   setRange,
   cost,
   setCost,
-  provider,
   select,
   openSettings,
   scanSummary,
@@ -85,7 +84,6 @@ export function Overview({
   setRange: (r: string) => void;
   cost: boolean;
   setCost: (c: boolean) => void;
-  provider: string;
   select: (p: string) => void;
   openSettings: () => void;
   scanSummary: string;
@@ -132,7 +130,7 @@ export function Overview({
         <Card className="hero-card">
           <div className="flex items-center justify-between gap-2">
             <small>今日用量</small>
-            <small>{h.session_count.toLocaleString("en-US")} 会话</small>
+            <small>UTC+8</small>
           </div>
           <div className="flex items-baseline justify-between gap-2 mt-1">
             <strong title={b.today_tokens.toLocaleString("en-US")}>
@@ -167,7 +165,10 @@ export function Overview({
         <Card className="kpi-mini-card">
           <div className="kpi-mini-grid">
             <div>
-              <small>时段总计</small>
+              <small>
+                {ranges[range as keyof typeof ranges] || range} ·{" "}
+                {h.session_count.toLocaleString("en-US")} 会话
+              </small>
               <b title={total.toLocaleString("en-US")}>{short(total)}</b>
             </div>
             <div>
@@ -210,15 +211,6 @@ export function Overview({
           onChange={(v) => setCost(v === "cost")}
         />
       </div>
-
-      {provider !== "all" && (
-        <div className="flex items-center">
-          <Button className="flat" onClick={() => select("all")}>
-            已筛选：{names[provider] || provider}
-            <X size={12} />
-          </Button>
-        </div>
-      )}
 
       <Card
         title={

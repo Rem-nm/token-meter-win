@@ -115,7 +115,12 @@ fn dsh_plain_compressed_and_bad_frame() {
     let t = tempfile::tempdir().unwrap();
     let paths = ["a.jsonl", "b.zst", "session.v4.jsonl.zstd"]
         .map(|n| write(t.path(), &format!(".dsh/sessions/chat/{n}"), &dsh()));
-    assert_eq!(discover(t.path(), t.path()).unwrap().len(), 3);
+    assert_eq!(
+        discover_with_extra(t.path(), t.path(), &EnvDirs::default(), &[])
+            .unwrap()
+            .len(),
+        3
+    );
     for p in &paths {
         let rows = parse(p, Provider::Dsh).unwrap();
         assert_eq!(rows[0].counts.uncached_input, 2);
@@ -140,7 +145,9 @@ fn python_reference_parity() {
         "Antigravity/x/.system_generated/logs/Transcript.JSONL",
         &[ag(7), earlier],
     );
-    let rows = State::default().scan(home, home, true).unwrap();
+    let rows = State::default()
+        .scan_with_env(home, home, &EnvDirs::default(), true)
+        .unwrap();
     assert_eq!(rows.len(), 5);
     let reference =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../win-sync/win_token_sync.py");
@@ -239,20 +246,35 @@ fn incremental_deletion_retry_and_isolation() {
     let p = write(h, AG, &[ag(1)]);
     let q = write(h, &AG.replace("sample", "other"), &[ag(2)]);
     let mut s = State::default();
-    assert_eq!(s.scan(h, h, false).unwrap()[0].counts.uncached_input, 3);
+    assert_eq!(
+        s.scan_with_env(h, h, &EnvDirs::default(), false).unwrap()[0]
+            .counts
+            .uncached_input,
+        3
+    );
     s.upload(&state, server, "win-pc", false, |_, _| Ok(()))
         .unwrap();
     let mut s = State::load(&state).unwrap();
-    s.scan(h, h, false).unwrap();
+    s.scan_with_env(h, h, &EnvDirs::default(), false).unwrap();
     assert_eq!(
         s.upload(&state, server, "win-pc", false, |_, _| panic!())
             .unwrap(),
         0
     );
     write(h, AG, &[ag(123)]);
-    assert_eq!(s.scan(h, h, false).unwrap()[0].counts.uncached_input, 125);
+    assert_eq!(
+        s.scan_with_env(h, h, &EnvDirs::default(), false).unwrap()[0]
+            .counts
+            .uncached_input,
+        125
+    );
     fs::remove_file(p).unwrap();
-    assert_eq!(s.scan(h, h, false).unwrap()[0].counts.uncached_input, 2);
+    assert_eq!(
+        s.scan_with_env(h, h, &EnvDirs::default(), false).unwrap()[0]
+            .counts
+            .uncached_input,
+        2
+    );
     assert!(s
         .upload(&state, server, "another", false, |_, _| anyhow::bail!(
             "offline"
@@ -260,7 +282,10 @@ fn incremental_deletion_retry_and_isolation() {
         .is_err());
     fs::remove_file(q).unwrap();
     let mut s = State::load(&state).unwrap();
-    assert!(s.scan(h, h, false).unwrap().is_empty());
+    assert!(s
+        .scan_with_env(h, h, &EnvDirs::default(), false)
+        .unwrap()
+        .is_empty());
     for env in ["win-pc", "another"] {
         let n = s
             .upload(&state, server, env, false, |body, n| {
@@ -418,9 +443,13 @@ fn failed_scan_preserves_previous_snapshot() {
     let home = t.path();
     let mut state = State::default();
     let p = write(home, ".dsh/sessions/chat/usage.zst", &dsh());
-    let previous = state.scan(home, home, false).unwrap();
+    let previous = state
+        .scan_with_env(home, home, &EnvDirs::default(), false)
+        .unwrap();
     fs::write(p, b"truncated").unwrap();
-    assert!(state.scan(home, home, false).is_err());
+    assert!(state
+        .scan_with_env(home, home, &EnvDirs::default(), false)
+        .is_err());
     assert_eq!(previous, state.totals().unwrap());
 }
 
@@ -429,7 +458,10 @@ fn live_rate_primary_and_fallback() {
     let l1 = TcpListener::bind("127.0.0.1:0").unwrap();
     let l2 = TcpListener::bind("127.0.0.1:0").unwrap();
     let u1 = format!("http://{}/fail", l1.local_addr().unwrap());
-    let u2 = format!("http://{}/ok", l2.local_addr().unwrap());
+    let u2 = format!(
+        "http://{}/v1/latest?base=USD&symbols=CNY",
+        l2.local_addr().unwrap()
+    );
     let h1 = std::thread::spawn(move || {
         let (mut s, _) = l1.accept().unwrap();
         let mut buf = [0; 1024];
@@ -439,7 +471,9 @@ fn live_rate_primary_and_fallback() {
     let h2 = std::thread::spawn(move || {
         let (mut s, _) = l2.accept().unwrap();
         let mut buf = [0; 1024];
-        let _ = s.read(&mut buf);
+        let n = s.read(&mut buf).unwrap();
+        let req = String::from_utf8_lossy(&buf[..n]);
+        assert!(req.starts_with("GET /v1/latest?base=USD&symbols=CNY "));
         let body = r#"{"rates":{"CNY":6.682196}}"#;
         let _ = write!(
             s,
@@ -486,7 +520,7 @@ fn codex_archived_extra_bom_and_token_usage_record() {
 
     let mut state = State::default();
     let report = state
-        .scan_resilient(home, home, &[extra_root], true)
+        .scan_resilient(home, home, &EnvDirs::default(), &[extra_root], true)
         .unwrap();
     assert_eq!(report.discovered.get(&Provider::Codex), Some(&2));
     assert!(report.skipped.is_empty());
@@ -508,11 +542,15 @@ fn resilient_scan_skips_bad_file_without_blocking_codex() {
     let home = t.path();
     let bad = write(home, ".dsh/sessions/chat/usage.zst", &dsh());
     let mut state = State::default();
-    let first = state.scan_resilient(home, home, &[], false).unwrap();
+    let first = state
+        .scan_resilient(home, home, &EnvDirs::default(), &[], false)
+        .unwrap();
     assert_eq!(first.rows.len(), 1);
     fs::write(&bad, b"corrupt").unwrap();
     write(home, ".codex/sessions/2026/12/30/ok.jsonl", &codex());
-    let second = state.scan_resilient(home, home, &[], false).unwrap();
+    let second = state
+        .scan_resilient(home, home, &EnvDirs::default(), &[], false)
+        .unwrap();
     assert_eq!(second.skipped.len(), 1);
     assert_eq!(second.discovered.get(&Provider::Codex), Some(&1));
     assert!(second.rows.iter().any(|b| b.key.provider == Provider::Codex));
@@ -529,10 +567,114 @@ fn codex_msix_container_discovery_and_watch_roots() {
         &codex(),
     );
     let mut state = State::default();
-    let report = state.scan_resilient(home, home, &[], true).unwrap();
+    let report = state
+        .scan_resilient(home, home, &EnvDirs::default(), &[], true)
+        .unwrap();
     assert_eq!(report.discovered.get(&Provider::Codex), Some(&1));
-    assert!(report.roots.iter().any(|r| r.provider == Provider::Codex && r.files == 1));
-    let watched = watch_roots(home, home, &[]);
+    assert!(report
+        .roots
+        .iter()
+        .any(|r| r.provider == Provider::Codex && r.files == 1));
+    let watched = watch_roots(home, home, &EnvDirs::default(), &[]);
     assert_eq!(watched.len(), 1);
-    assert!(watched[0].to_string_lossy().contains("OpenAI.Codex_2p2nqsd0c76g0"));
+    assert!(watched[0]
+        .to_string_lossy()
+        .contains("OpenAI.Codex_2p2nqsd0c76g0"));
+}
+
+#[test]
+fn parser_version_upgrade_reparses_legacy_empty_snapshot() {
+    let t = tempfile::tempdir().unwrap();
+    let home = t.path();
+    let p = write(
+        home,
+        ".codex/sessions/legacy.jsonl",
+        &[json!({
+            "timestamp": TS,
+            "type": "token_usage_record",
+            "payload": {
+                "session_id": "legacy-1",
+                "response_id": "r-1",
+                "model": "gpt-6",
+                "usage": {
+                    "input_tokens": 500,
+                    "cached_input_tokens": 0,
+                    "cache_write_input_tokens": 0,
+                    "reasoning_output_tokens": 0,
+                    "output_tokens": 100,
+                    "total_tokens": 600
+                }
+            }
+        })],
+    );
+    let meta = fs::metadata(&p).unwrap();
+    let mtime_ns = meta
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let state_path = home.join("state.json");
+    let legacy_json = json!({
+        "files": {
+            p.to_string_lossy().to_string(): {
+                "mtime_ns": mtime_ns,
+                "size": meta.len(),
+                "provider": "codex",
+                "rows": []
+            }
+        },
+        "destinations": {}
+    });
+    fs::write(&state_path, legacy_json.to_string()).unwrap();
+    let mut state = State::load(&state_path).unwrap();
+    let report = state
+        .scan_resilient(home, home, &EnvDirs::default(), &[], false)
+        .unwrap();
+    assert_eq!(report.rows.len(), 1);
+    assert_eq!(report.rows[0].counts.uncached_input, 500);
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_directory_access_preserves_snapshots_without_zero_deletion() {
+    use std::os::unix::fs::symlink;
+    let t = tempfile::tempdir().unwrap();
+    let home = t.path();
+    let extra = home.join("wsl-share");
+    let log = write(&extra, "sessions/run.jsonl", &codex());
+    let mut state = State::default();
+    let first = state
+        .scan_resilient(
+            home,
+            home,
+            &EnvDirs::default(),
+            std::slice::from_ref(&extra),
+            false,
+        )
+        .unwrap();
+    assert_eq!(first.rows.len(), 1);
+    // Disappearing configured root (e.g. unmounted drive / stopped WSL share) must retain snapshots.
+    fs::remove_dir_all(&extra).unwrap();
+    let missing = state
+        .scan_resilient(
+            home,
+            home,
+            &EnvDirs::default(),
+            std::slice::from_ref(&extra),
+            false,
+        )
+        .unwrap();
+    assert_eq!(missing.rows, first.rows);
+    assert!(!missing.skipped.is_empty());
+    // Replace the extra root with a symlink loop to simulate a transient IO/UNC failure.
+    let loop_b = home.join("wsl-loop-b");
+    symlink(&loop_b, &extra).unwrap();
+    symlink(&extra, &loop_b).unwrap();
+    let second = state
+        .scan_resilient(home, home, &EnvDirs::default(), &[extra], false)
+        .unwrap();
+    assert_eq!(second.rows, first.rows);
+    assert!(!second.skipped.is_empty());
+    assert!(log.to_string_lossy().contains("run.jsonl"));
 }

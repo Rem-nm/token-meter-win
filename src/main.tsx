@@ -20,6 +20,7 @@ import {
   emptySummary,
   format,
   Info,
+  names,
   percent,
   short,
   Summary,
@@ -223,6 +224,7 @@ function App() {
   const monthRatio = cfg.monthly ? b.month_cost_usd / cfg.monthly : 0;
   const notice =
     error || (fallback ? "已回退至本机 · " + fallback : status.error);
+  const miniTag = fallback ? "仅本机" : status.error ? "异常" : "";
 
   if (isMini) {
     return (
@@ -239,6 +241,18 @@ function App() {
             }}
             label="设备"
           />
+          {miniTag && (
+            <span
+              className="mini-tag"
+              title={notice}
+              onClick={() => {
+                setPage(2);
+                action("expand");
+              }}
+            >
+              {miniTag}
+            </span>
+          )}
           <div className="ml-auto flex items-center gap-0.5">
             <button
               className={"icon-btn " + (cfg.top ? "active" : "")}
@@ -403,6 +417,19 @@ function App() {
           </div>
         )}
 
+        {page !== 2 && provider !== "all" && (
+          <div className="flex items-center mb-2.5">
+            <button
+              className="btn flat"
+              onClick={() => select("all")}
+              title="点击清除提供方筛选"
+            >
+              已筛选：{names[provider] || provider}
+              <X size={12} />
+            </button>
+          </div>
+        )}
+
         {page === 0 ? (
           <Overview
             {...{
@@ -413,7 +440,6 @@ function App() {
               setRange,
               cost,
               setCost,
-              provider,
               select,
             }}
             openSettings={() => setPage(2)}

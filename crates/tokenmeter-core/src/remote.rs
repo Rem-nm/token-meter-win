@@ -84,6 +84,14 @@ pub const RATE_URLS: &[&str] = &[
     "https://api.frankfurter.dev/v1/latest?base=USD&symbols=CNY",
 ];
 
+fn rate_url(raw: &str) -> Result<String> {
+    let base = raw.split_once('?').map(|(b, _)| b).unwrap_or(raw);
+    endpoint(base)?;
+    ensure!(printable(raw) && !raw.contains(['\\', ' ', '#']), "无效汇率地址");
+    let u = Url::parse(raw)?;
+    Ok(u.into())
+}
+
 pub fn live_rate() -> Result<(f64, String)> {
     live_rate_from(RATE_URLS)
 }
@@ -92,11 +100,11 @@ pub fn live_rate_from(urls: &[&str]) -> Result<(f64, String)> {
     let client = Client::builder()
         .redirect(Policy::none())
         .timeout(Duration::from_secs(10))
-        .user_agent("TokenMeter/1.1")
+        .user_agent("TokenMeter/2.0")
         .build()?;
     let mut last_err = anyhow::anyhow!("无法获取实时汇率");
     for &raw in urls {
-        let Ok(url) = endpoint(raw) else {
+        let Ok(url) = rate_url(raw) else {
             continue;
         };
         let host = Url::parse(&url)
