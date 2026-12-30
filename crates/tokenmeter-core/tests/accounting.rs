@@ -1040,7 +1040,7 @@ fn incremental_engine_cache_skips_unchanged_providers() {
     let first = state
         .scan_resilient(home, home, &EnvDirs::default(), &[], false)
         .unwrap();
-    assert_eq!(first.parsed_engine_providers, 2);
+    assert_eq!(first.parsed_engine_providers, 3);
 
     // Unchanged second scan hits cache for all tokscale providers (0 re-parses).
     let second = state
@@ -1049,7 +1049,7 @@ fn incremental_engine_cache_skips_unchanged_providers() {
     assert_eq!(second.parsed_engine_providers, 0);
     assert_eq!(second.rows, first.rows);
 
-    // Updating only Codex still performs 0 tokscale re-parses (handled by native cache).
+    // Updating only Codex re-parses ONLY Codex (1 provider), keeping Gemini & Qwen cached.
     let mut more_codex = codex();
     more_codex.push(sample(6, 2));
     write(home, ".codex/sessions/run.jsonl", &more_codex);
@@ -1057,9 +1057,9 @@ fn incremental_engine_cache_skips_unchanged_providers() {
     let third = state
         .scan_resilient(home, home, &EnvDirs::default(), &[], false)
         .unwrap();
-    assert_eq!(third.parsed_engine_providers, 0);
+    assert_eq!(third.parsed_engine_providers, 1);
 
-    // Updating only Gemini re-parses ONLY Gemini (1 provider), keeping Qwen cached.
+    // Updating only Gemini re-parses ONLY Gemini (1 provider), keeping Codex & Qwen cached.
     write_gemini(12345);
     let fourth = state
         .scan_resilient(home, home, &EnvDirs::default(), &[], false)
@@ -1072,9 +1072,85 @@ fn incremental_engine_cache_skips_unchanged_providers() {
         .unwrap();
     assert_eq!(gem_row.counts.uncached_input, 12345);
 
-    // Full scan bypasses cache and re-parses both tokscale providers.
+    // Full scan bypasses cache and re-parses all three tokscale providers.
     let fifth = state
         .scan_resilient(home, home, &EnvDirs::default(), &[], true)
         .unwrap();
-    assert_eq!(fifth.parsed_engine_providers, 2);
+    assert_eq!(fifth.parsed_engine_providers, 3);
+}
+
+#[test]
+fn codex_forked_replay_archived_dup_and_stale_regression_do_not_inflate() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+
+    let ev = |tot_in: u64, tot_cached: u64, tot_out: u64, last_in: u64, last_out: u64| {
+        json!({
+            "type": "event_msg",
+            "timestamp": TS,
+            "payload": {
+                "type": "token_count",
+                "info": {
+                    "total_token_usage": {
+                        "input_tokens": tot_in,
+                        "cached_input_tokens": tot_cached,
+                        "output_tokens": tot_out,
+                        "reasoning_output_tokens": 0,
+                        "total_tokens": tot_in + tot_out
+                    },
+                    "last_token_usage": {
+                        "input_tokens": last_in,
+                        "cached_input_tokens": 0,
+                        "output_tokens": last_out,
+                        "reasoning_output_tokens": 0,
+                        "total_tokens": last_in + last_out
+                    }
+                }
+            }
+        })
+    };
+
+    // Parent rollout with an out-of-order stale cumulative snapshot (100M -> 99.5M -> 100M).
+    let parent = vec![
+        json!({"type": "session_meta", "payload": {"id": "parent-uuid"}}),
+        json!({"type": "turn_context", "payload": {"model": "gpt-5.4"}}),
+        ev(100_000_000, 90_000_000, 1_000_000, 1_000_000, 10_000),
+        ev(99_500_000, 89_500_000, 995_000, 500_000, 5_000),
+        ev(100_000_000, 90_000_000, 1_000_000, 1_000_000, 10_000),
+    ];
+    let p_file = write(home, ".codex/sessions/2026/08/26/rollout-parent.jsonl", &parent);
+    // Exact duplicate in archived_sessions must count once.
+    write(home, ".codex/archived_sessions/rollout-parent-archived.jsonl", &parent);
+    // Forked child rollout replaying parent history must NOT be re-counted.
+    let child = vec![
+        json!({"type": "session_meta", "payload": {"id": "child-uuid", "forked_from_id": "parent-uuid", "source": "user"}}),
+        json!({"type": "turn_context", "payload": {"model": "gpt-5.4"}}),
+        ev(100_000_000, 90_000_000, 1_000_000, 1_000_000, 10_000),
+    ];
+    write(home, ".codex/sessions/2026/08/26/rollout-child.jsonl", &child);
+
+    // Direct collect.rs parser must also ignore the stale regression without inflating.
+    let direct = parse(&p_file, Provider::Codex).unwrap();
+    assert_eq!(direct.len(), 1);
+    assert_eq!(direct[0].counts.uncached_input, 10_000_000);
+    assert_eq!(direct[0].counts.cache_read, 90_000_000);
+    assert_eq!(direct[0].counts.other_output, 1_000_000);
+
+    // Full scan across sessions + archived_sessions + forked child must emit only
+    // the parent's actual turn usage (1M input + 10K output) once — NOT the 100M
+    // carried total, NOT stale regressions, NOT archived copy, and NOT forked child replay.
+    let mut state = State::default();
+    let report = state
+        .scan_resilient(home, home, &EnvDirs::default(), &[], false)
+        .unwrap();
+    let codex_rows: Vec<_> = report
+        .rows
+        .iter()
+        .filter(|r| r.key.provider == Provider::Codex)
+        .collect();
+    assert_eq!(codex_rows.len(), 1);
+    assert_eq!(codex_rows[0].counts.uncached_input, 1_000_000);
+    assert_eq!(codex_rows[0].counts.cache_read, 0);
+    assert_eq!(codex_rows[0].counts.other_output, 10_000);
+    assert_eq!(codex_rows[0].counts.requests, 1);
 }

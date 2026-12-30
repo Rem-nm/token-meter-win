@@ -18,7 +18,7 @@ pub fn save_json(path: &Path, value: &impl Serialize) -> Result<()> {
     Ok(())
 }
 
-const PARSER_VERSION: u32 = 4;
+const PARSER_VERSION: u32 = 5;
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Snapshot {
@@ -72,6 +72,8 @@ pub struct State {
     sources: engine::Sources,
     #[serde(default)]
     engine_cache: engine::EngineCache,
+    #[serde(default)]
+    schema_version: u32,
     #[serde(default)]
     incomplete: bool,
     #[serde(default)]
@@ -262,6 +264,11 @@ impl State {
             if ids.len() == 1 && upstream.is_none() {
                 upstream = engine.sessions.remove(&key(ids.first().unwrap().clone()));
             }
+            let covered_by_tokscale = !snap.compatibility
+                && matches!(snap.provider.id(), "codex" | "claude_code")
+                && engine
+                    .tokscale_covered
+                    .contains(&(snap.provider.clone(), collect::transcript_base_key(path)));
             if (supplemental(path) || snap.provider == Provider::Antigravity)
                 && ids.iter().all(|id| claimed.contains(&key(id.clone())))
             {
@@ -273,6 +280,10 @@ impl State {
                     c.session_ids.clone_from(&ids);
                     totals.entry(k).or_default().add(&c)?;
                 }
+            } else if covered_by_tokscale {
+                // Tokscale intentionally deduplicated or skipped this rollout (e.g.
+                // forked-child parent history replay or archived duplicate). Do not
+                // re-inject naive collect.rs totals.
             } else {
                 for row in &snap.rows {
                     totals
@@ -288,18 +299,22 @@ impl State {
             }
         }
         let previous = self.totals()?;
-        for row in &previous {
-            let p = &row.key.provider;
-            if !totals.contains_key(&row.key)
-                && self.sources.get(p).is_some_and(|old| {
-                    !old.is_empty()
-                        && engine
-                            .sources
-                            .get(p)
-                            .is_some_and(|current| old.is_subset(current))
-                })
-            {
-                failed.insert(p.clone());
+        // Skip vanished-key retention during a parser schema upgrade so fixed dedup
+        // rules cleanly retire previously over-counted buckets.
+        if self.schema_version == PARSER_VERSION {
+            for row in &previous {
+                let p = &row.key.provider;
+                if !totals.contains_key(&row.key)
+                    && self.sources.get(p).is_some_and(|old| {
+                        !old.is_empty()
+                            && engine
+                                .sources
+                                .get(p)
+                                .is_some_and(|current| old.is_subset(current))
+                    })
+                {
+                    failed.insert(p.clone());
+                }
             }
         }
         // Upstream parsing can silently skip unreadable databases. Retain the
@@ -361,6 +376,7 @@ impl State {
         self.files = next;
         self.sources = engine.sources;
         self.engine_cache = engine.cache;
+        self.schema_version = PARSER_VERSION;
         self.merged = Some(rows.clone());
         Ok(ScanReport {
             rows,

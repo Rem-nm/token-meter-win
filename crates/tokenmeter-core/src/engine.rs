@@ -11,7 +11,7 @@ use tokscale_core::{self as tok, ClientId, LocalParseOptions, ScannerSettings};
 pub(crate) type Sources = BTreeMap<Provider, BTreeSet<PathBuf>>;
 pub(crate) type Sessions = BTreeMap<(Provider, String), Totals>;
 
-const ENGINE_CACHE_VERSION: u32 = 1;
+const ENGINE_CACHE_VERSION: u32 = 2;
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(crate) struct CachedProvider {
@@ -33,6 +33,7 @@ pub(crate) struct Engine {
     pub roots: Vec<RootHit>,
     pub failed: BTreeSet<Provider>,
     pub cache: EngineCache,
+    pub tokscale_covered: BTreeSet<(Provider, PathBuf)>,
     #[allow(dead_code)]
     pub parsed_providers: usize,
 }
@@ -243,15 +244,19 @@ pub(crate) fn scan(
     }
     for root in &native.roots {
         let id = match root.provider.id() {
-            "codex" if extra.iter().any(|d| Path::new(&root.path).starts_with(d)) => "codex",
-            "claude_code" if env.claude_config_dir.is_some() => "claude",
+            "codex" => "codex",
+            "claude_code" if env.claude_config_dir.is_some()
+                || extra.iter().any(|d| Path::new(&root.path).starts_with(d)) =>
+            {
+                "claude"
+            }
             _ => continue,
         };
-        settings
-            .extra_scan_paths
-            .entry(id.into())
-            .or_default()
-            .push(PathBuf::from(&root.path));
+        let p = PathBuf::from(&root.path);
+        let entry = settings.extra_scan_paths.entry(id.into()).or_default();
+        if !entry.contains(&p) {
+            entry.push(p);
+        }
     }
     let scan =
         tok::scan_all_clients_with_scanner_settings(&home, &clients, env.use_env_roots, &settings);
@@ -260,16 +265,22 @@ pub(crate) fn scan(
         failed.insert(Provider::new("devin-cli"));
     }
 
-    // Native collect.rs incrementally caches Codex, Claude Code, Antigravity, and DSH
-    // per-file by (mtime, size). Only ask tokscale-core to parse files not already
-    // handled by native collect.rs, and cache every tokscale provider by file stamps.
+    // Track every Codex/Claude Code file discovered by tokscale-core so state.rs
+    // preserves tokscale-core's cross-file forked-child and archived deduplication.
+    let mut tokscale_covered = BTreeSet::new();
+    for provider in [Provider::Codex, Provider::ClaudeCode] {
+        if let Some(paths) = sources.get(&provider) {
+            for p in paths {
+                tokscale_covered.insert((provider.clone(), collect::transcript_base_key(p)));
+            }
+        }
+    }
+
+    // Native collect.rs incrementally caches Antigravity and DSH per-file by (mtime, size).
+    // Keep Codex and Claude Code routed through tokscale-core (with per-provider stamp cache)
+    // so cross-file forked-child replay and out-of-order token_count dedup always run.
     let mut tokscale_only = sources.clone();
-    for provider in [
-        Provider::Codex,
-        Provider::ClaudeCode,
-        Provider::Antigravity,
-        Provider::Dsh,
-    ] {
+    for provider in [Provider::Antigravity, Provider::Dsh] {
         let bases: BTreeSet<_> = native
             .files
             .iter()
@@ -452,6 +463,7 @@ pub(crate) fn scan(
         roots,
         failed,
         cache: next_cache,
+        tokscale_covered,
         parsed_providers,
     })
 }

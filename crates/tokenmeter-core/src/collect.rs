@@ -637,11 +637,31 @@ pub(crate) fn parse_compatible(path: &Path, provider: Provider) -> Result<(Vec<B
                 // Even an undated sample advances the cumulative baseline.
                 let delta = if nonempty(total) {
                     let curr = codex_counts(total);
-                    match prev.replace(curr) {
-                        None => curr,
+                    let last_c = codex_counts(last);
+                    match prev {
+                        None => {
+                            prev = Some(curr);
+                            curr
+                        }
                         Some(old) if old == curr => continue,
-                        Some(old) if curr[5] < old[5] => codex_counts(last),
-                        Some(old) => std::array::from_fn(|j| curr[j].saturating_sub(old[j])),
+                        Some(old) if curr[5] < old[5] => {
+                            // Treat minor out-of-order cumulative regressions as stale
+                            // snapshots rather than hard resets so we never double-count.
+                            let stale = old[5] > 0
+                                && curr[5] > 0
+                                && (curr[5].saturating_mul(100) >= old[5].saturating_mul(98)
+                                    || (last_c[5] > 0
+                                        && curr[5].saturating_add(last_c[5]) >= old[5]));
+                            if stale {
+                                continue;
+                            }
+                            prev = Some(curr);
+                            last_c
+                        }
+                        Some(old) => {
+                            prev = Some(curr);
+                            std::array::from_fn(|j| curr[j].saturating_sub(old[j]))
+                        }
                     }
                 } else if nonempty(last) {
                     let inc = codex_counts(last);
