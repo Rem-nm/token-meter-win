@@ -9,448 +9,469 @@ import {
   YAxis,
 } from "recharts";
 import {
-  ChartNoAxesCombined,
-  FolderSearch,
-  Grid3x3,
-  List,
-  X,
+  Bot,
+  ChevronDown,
+  ChevronUp,
+  Clock3,
+  CodeXml,
+  Command,
+  Leaf,
+  Orbit,
+  Sparkles,
+  Terminal,
+  TrendingUp,
+  Wand2,
 } from "lucide-react";
 import {
+  allChartIds,
+  chartIds,
   color,
   Config,
   Format,
   names,
   percent,
-  ranges,
+  projectionFactor,
   short,
   Summary,
 } from "./data";
 import { Bar, Button, Card, Seg } from "./ui";
 import { Calendar } from "./Calendar";
 
-type View = { s: Summary; fmt: Format };
+type Props = { s: Summary; fmt: Format };
+const label = (s: Summary, id: string) =>
+  s.headline.providers.find((p) => p.id === id)?.name || names[id] || id;
+function Dot({ id }: { id: string }) {
+  return <i className="dot shrink-0" style={{ background: color(id) }} />;
+}
 
-export function Providers({
+function ProviderHeroCard({
   s,
   fmt,
   select,
-}: { select?: (k: string) => void } & View) {
-  const rows = [...s.headline.providers].sort(
-    (a, b) => fmt.value(b) - fmt.value(a),
-  );
-  const total = fmt.cost ? s.headline.total_cost_usd : s.headline.total_tokens;
-  if (!rows.length) return <p className="muted text-xs py-2">暂无提供方用量</p>;
+}: { select: (id: string) => void } & Props) {
+  const [expanded, expand] = useState(false);
+  const h = s.headline;
+  const ranked = [...h.providers].sort((a, b) => b.tokens - a.tokens);
   return (
-    <div className="providers">
-      {rows.map((p) => {
-        const v = fmt.value(p),
-          ratio = v / total || 0;
+    <Card className="hero-card">
+      <div className="muted">{fmt.cost ? "总费用" : "处理的 token"}</div>
+      <strong title={h.total_tokens.toLocaleString("en-US") + " Token"}>
+        {fmt.cost ? fmt.money(h.total_cost_usd) : short(h.total_tokens)}
+      </strong>
+      <div className="hero-meta">
+        <span>{h.session_count} 个会话</span>
+        <Clock3 size={12} />
+        {new Date(s.generated_at).toLocaleTimeString("zh-CN", {
+          hour: "2-digit",
+          minute: "2-digit",
+        })}{" "}
+        更新
+      </div>
+      {!ranked.length && <div className="no-data">此范围内暂无会话</div>}
+      {ranked.slice(0, expanded ? undefined : 6).map((p) => {
+        const Icon =
+          (
+            {
+              codex: Terminal,
+              claude_code: Sparkles,
+              antigravity: Orbit,
+              dsh: Bot,
+              cursor: Command,
+              gemini: Wand2,
+            } as Record<string, typeof Bot>
+          )[p.id] || CodeXml;
+        const selected = s.provider === p.id;
         return (
           <button
             key={p.id}
-            disabled={!select}
-            onClick={() => select?.(s.provider === p.id ? "all" : p.id)}
-            className={"provider " + (s.provider === p.id ? "selected" : "")}
-            title={select ? "点击筛选或取消筛选" : undefined}
+            className="provider"
+            aria-pressed={selected}
+            title={selected ? "取消筛选" : p.name}
+            onClick={() => select(selected ? "all" : p.id)}
           >
-            <span className="flex gap-1.5 items-center min-w-0 truncate">
-              <i className="dot" style={{ background: color(p.id) }} />
-              <span className="truncate">{names[p.id] || p.name}</span>
+            <Dot id={p.id} />
+            <span className="provider-icon" style={{ color: color(p.id) }}>
+              <Icon size={16} />
             </span>
-            <Bar ratio={ratio} color={color(p.id)} />
-            <b>{fmt.amount(v)}</b>
-            <small>{percent(ratio)}</small>
+            <span className="min-w-0 flex-1">
+              <span className="block truncate">
+                <b>{p.name}</b> <small>{p.sessions} 个会话</small>
+              </span>
+              <small className="block truncate">
+                占 token 的 {percent(p.tokens / h.total_tokens)} ·{" "}
+                {fmt.money(p.cost_usd)}
+              </small>
+            </span>
+            <b>{fmt.amount(fmt.value(p))}</b>
           </button>
         );
       })}
+      {ranked.length > 6 && (
+        <button className="expand-list" onClick={() => expand(!expanded)}>
+          {expanded ? (
+            <>
+              收起 <ChevronUp size={14} />
+            </>
+          ) : (
+            <>
+              展开全部 ({ranked.length} 个平台) <ChevronDown size={14} />
+            </>
+          )}
+        </button>
+      )}
+    </Card>
+  );
+}
+
+function UsageChartCard({ s, fmt }: Props) {
+  const allIds = allChartIds(s);
+  const ids = chartIds(s);
+  const interval =
+    ({ hour: "每小时", week: "每周", month: "每月" } as Record<string, string>)[
+      s.series_granularity
+    ] || "每天";
+  const points = s.series.map((p) => ({
+    label: p.label,
+    values: ids.map(
+      (id) =>
+        (fmt.cost ? p.by_provider_cost_usd : p.by_provider_tokens)?.[id] ??
+        (ids.length === 1 ? (fmt.cost ? p.total_cost_usd : p.total_tokens) : 0),
+    ),
+  }));
+  return (
+    <Card
+      title={interval + (fmt.cost ? "产生的费用" : "处理的 token")}
+      tools={allIds.length > ids.length && <small>按 token 排名前 6</small>}
+    >
+      {points.length && ids.length ? (
+        <>
+          <div className="chart">
+            <ResponsiveContainer width="100%" height="100%">
+              <AreaChart
+                data={points}
+                margin={{ top: 8, right: 10, left: 0, bottom: 0 }}
+              >
+                <defs>
+                  {ids.map((id, i) => (
+                    <linearGradient
+                      key={id}
+                      id={"area" + i}
+                      x1="0"
+                      x2="0"
+                      y1="0"
+                      y2="1"
+                    >
+                      <stop stopColor={color(id)} stopOpacity=".22" />
+                      <stop
+                        offset="1"
+                        stopColor={color(id)}
+                        stopOpacity=".015"
+                      />
+                    </linearGradient>
+                  ))}
+                </defs>
+                <CartesianGrid vertical={false} stroke="var(--hairline)" />
+                <XAxis
+                  dataKey="label"
+                  axisLine={false}
+                  tickLine={false}
+                  tick={{ fontSize: 10, fill: "var(--muted)" }}
+                  minTickGap={30}
+                  interval="preserveStartEnd"
+                />
+                <YAxis
+                  width={48}
+                  axisLine={false}
+                  tickLine={false}
+                  tickCount={4}
+                  tick={{ fontSize: 10, fill: "var(--muted)" }}
+                  tickFormatter={(v) =>
+                    fmt.cost ? fmt.symbol + short(v * fmt.factor) : short(v)
+                  }
+                />
+                <Tooltip
+                  cursor={{ stroke: "var(--muted)", strokeDasharray: "3 3" }}
+                  content={({ active, payload }) => {
+                    const point = payload?.[0]?.payload as
+                      (typeof points)[number] | undefined;
+                    return active && point ? (
+                      <div className="charttip">
+                        <b>{point.label}</b>
+                        {ids.map((id, i) => (
+                          <span key={id} className="flex items-center gap-2">
+                            <Dot id={id} />
+                            {label(s, id)}
+                            <b className="ml-auto">
+                              {fmt.amount(point.values[i])}
+                            </b>
+                          </span>
+                        ))}
+                      </div>
+                    ) : null;
+                  }}
+                />
+                {ids.map((id, i) => (
+                  <Area
+                    key={id}
+                    name={label(s, id)}
+                    type="monotone"
+                    dataKey={"values[" + i + "]"}
+                    stroke={color(id)}
+                    strokeWidth={1.8}
+                    fill={"url(#area" + i + ")"}
+                    dot={points.length === 1}
+                    isAnimationActive={false}
+                  />
+                ))}
+              </AreaChart>
+            </ResponsiveContainer>
+          </div>
+          <div className="legend">
+            {ids.map((id) => (
+              <span key={id}>
+                <Dot id={id} />
+                {label(s, id)}
+              </span>
+            ))}
+          </div>
+        </>
+      ) : (
+        <div className="no-data">此范围内暂无趋势数据</div>
+      )}
+    </Card>
+  );
+}
+
+function KpiGridCard({ s, fmt }: Props) {
+  const t = s.totals;
+  return (
+    <Card>
+      <div className="kpis">
+        {[
+          t.processed_tokens,
+          t.cached_input,
+          t.uncached_input,
+          t.output_tokens,
+        ].map((n, i) => (
+          <div key={i}>
+            <small>
+              {["处理的 token", "缓存的输入", "未缓存的输入", "输出"][i]}
+            </small>
+            <b title={n.toLocaleString()}>{short(n)}</b>
+          </div>
+        ))}
+      </div>
+      <div className="savings">
+        <Leaf size={16} />
+        缓存节省<b className="ml-auto">{fmt.money(t.cache_saved_usd)}</b>
+      </div>
+    </Card>
+  );
+}
+function TypeBreakdownCard({ s }: Pick<Props, "s">) {
+  const items = [
+    "input",
+    "cache_read",
+    "cache_write",
+    "reasoning",
+    "other_output",
+  ].map((k, i) => ({
+    name: ["输入", "缓存读取", "缓存写入", "推理", "其他输出"][i],
+    value: s.breakdown[k] || 0,
+    background: [
+      "var(--ink)",
+      "var(--violet)",
+      "var(--azure)",
+      "var(--coral)",
+      "#14b8a6",
+    ][i],
+  }));
+  return (
+    <Card title="按类型统计的 token">
+      <div className="stack-bar">
+        {items.map((v) => (
+          <i
+            key={v.name}
+            style={{ flexGrow: v.value, background: v.background }}
+          />
+        ))}
+      </div>
+      <div className="breakdown">
+        {items.map((v) => (
+          <div key={v.name}>
+            <i style={{ background: v.background }} />
+            {v.name}
+            <b className="ml-auto" title={v.value.toLocaleString()}>
+              {short(v.value)}
+            </b>
+          </div>
+        ))}
+      </div>
+    </Card>
+  );
+}
+
+function DetailTableCard({ s, fmt }: Props) {
+  const [mode, setMode] = useState("model");
+  const model = mode === "model";
+  const total = fmt.cost ? s.headline.total_cost_usd : s.headline.total_tokens;
+  const rows = model
+    ? [...s.by_model].sort((a, b) => fmt.value(b) - fmt.value(a))
+    : s.by_day;
+  return (
+    <Card
+      className="details"
+      title="明细"
+      tools={
+        <Seg
+          opts={{ model: "模型", day: "每日", heat: "热力图" }}
+          value={mode}
+          onChange={setMode}
+          label="明细"
+        />
+      }
+    >
+      {mode === "heat" ? (
+        <Calendar days={s.heatmap_days} provider={s.provider} fmt={fmt} />
+      ) : rows.length ? (
+        <div className="overflow-x-auto">
+          <table>
+            <thead>
+              <tr>
+                <th>{model ? "模型" : "日期"}</th>
+                <th>Token</th>
+                <th>费用</th>
+                <th>{model ? "占比" : "请求"}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((r) => (
+                <tr key={"day" in r ? r.day : r.provider + "/" + r.model}>
+                  <td>
+                    {"day" in r ? (
+                      r.day
+                    ) : (
+                      <div
+                        className="flex items-center gap-1.5 max-w-[170px]"
+                        title={label(s, r.provider) + " · " + r.model}
+                      >
+                        <Dot id={r.provider} />
+                        <span className="truncate">{r.model}</span>
+                      </div>
+                    )}
+                  </td>
+                  <td>{short(r.tokens)}</td>
+                  <td>{fmt.money(r.cost_usd)}</td>
+                  <td>
+                    {model
+                      ? percent(total ? fmt.value(r) / total : 0)
+                      : r.requests.toLocaleString()}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      ) : (
+        <div className="no-data">暂无明细</div>
+      )}
+    </Card>
+  );
+}
+
+export function Dashboard({
+  s,
+  fmt,
+  select,
+}: Props & { select: (id: string) => void }) {
+  return (
+    <div className="dashboard">
+      <ProviderHeroCard {...{ s, fmt, select }} />
+      <div className="trend-metrics">
+        <UsageChartCard {...{ s, fmt }} />
+        <KpiGridCard {...{ s, fmt }} />
+      </div>
+      <TypeBreakdownCard s={s} />
+      <DetailTableCard {...{ s, fmt }} />
     </div>
   );
 }
 
-export function Overview({
+export function BudgetLimitCard({
   s,
   fmt,
   cfg,
-  range,
-  setRange,
-  cost,
-  setCost,
-  select,
-  openSettings,
-  scanSummary,
-}: View & {
-  cfg: Config;
-  range: string;
-  setRange: (r: string) => void;
-  cost: boolean;
-  setCost: (c: boolean) => void;
-  select: (p: string) => void;
-  openSettings: () => void;
-  scanSummary: string;
-}) {
-  const h = s.headline,
-    t = s.totals,
-    b = s.budget_metrics;
-  const monthRatio = cfg.monthly ? b.month_cost_usd / cfg.monthly : 0;
-  const date = new Date(new Date(s.generated_at).getTime() + 8 * 3600000);
-  const daysInMonth = new Date(
-    Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + 1, 0),
-  ).getUTCDate();
-  const projected = (b.month_cost_usd / date.getUTCDate()) * daysInMonth;
-
-  const unit: Record<string, string> = {
-    hour: "小时",
-    day: "天",
-    week: "周",
-    month: "月",
-  };
-  const labels: Record<string, string> = {
-    input: "输入",
-    cache_read: "缓存读取",
-    cache_write: "缓存写入",
-    reasoning: "推理",
-    other_output: "其他输出",
-  };
-  const inks: Record<string, string> = {
-    input: "#f46b36",
-    cache_read: "#8071de",
-    cache_write: "#eeb154",
-    reasoning: "#458dda",
-    other_output: "#40ac97",
-  };
-  const points = s.series.map((p) => ({
-    ...p,
-    amount: fmt.cost ? p.total_cost_usd : p.total_tokens,
-  }));
-  const total = h.total_tokens;
-
+  edit,
+}: Props & { cfg: Config; edit: () => void }) {
+  const b = s.budget_metrics;
+  const factor = projectionFactor(s.generated_at);
   return (
-    <div className="stack">
-      <div className="hero-grid">
-        <Card className="hero-card">
-          <div className="flex items-center justify-between gap-2">
-            <small>今日用量</small>
-            <small>UTC+8</small>
-          </div>
-          <div className="flex items-baseline justify-between gap-2 mt-1">
-            <strong title={b.today_tokens.toLocaleString("en-US")}>
-              {short(b.today_tokens)}
-            </strong>
-            <b className="accent text-base">{fmt.money(b.today_cost_usd)}</b>
-          </div>
-          <div className="flex items-center justify-between text-xs mt-2.5">
-            <span className="muted">本月 {short(b.month_tokens)}</span>
-            <b>{fmt.money(b.month_cost_usd)}</b>
-          </div>
-          <div className="mt-1.5">
-            <Bar
-              ratio={monthRatio}
-              color={
-                cfg.monthly && b.month_cost_usd > cfg.monthly
-                  ? "#e24545"
-                  : "var(--accent)"
-              }
-            />
-          </div>
-          <div className="flex items-center justify-between mt-1.5">
-            <small>
-              {cfg.monthly
-                ? `月预算 ${fmt.money(cfg.monthly)} · ${percent(monthRatio)}`
-                : "未设月预算"}
-            </small>
-            <small>预计月底 {fmt.money(projected)}</small>
-          </div>
-        </Card>
-
-        <Card className="kpi-mini-card">
-          <div className="kpi-mini-grid">
-            <div>
-              <small>
-                {ranges[range as keyof typeof ranges] || range} ·{" "}
-                {h.session_count.toLocaleString("en-US")} 会话
-              </small>
-              <b title={total.toLocaleString("en-US")}>{short(total)}</b>
-            </div>
-            <div>
-              <small>预估费用</small>
-              <b className="text-[#159675]">{fmt.money(h.total_cost_usd)}</b>
-            </div>
-            <div>
-              <small>缓存读取</small>
-              <b className="text-[#8570ed]">{percent(t.cached_input / total)}</b>
-            </div>
-            <div>
-              <small>缓存节省</small>
-              <b>{fmt.money(t.cache_saved_usd)}</b>
-            </div>
-          </div>
-        </Card>
-      </div>
-
-      {!total && (
-        <div className="empty-box">
-          <FolderSearch size={16} className="shrink-0 accent" />
-          <div className="min-w-0 flex-1">
-            <div className="text-xs font-medium">当前范围暂无用量</div>
-            <small className="block truncate">
-              {scanSummary || "可在设置中查看扫描目录或添加自定义 Codex 路径"}
-            </small>
-          </div>
-          <Button className="flat" onClick={openSettings}>
-            检查目录
-          </Button>
-        </div>
-      )}
-
-      <div className="tools">
-        <Seg label="时段" opts={ranges} value={range} onChange={setRange} />
-        <Seg
-          label="指标"
-          value={cost ? "cost" : "token"}
-          opts={{ token: "Token", cost: "费用" }}
-          onChange={(v) => setCost(v === "cost")}
-        />
-      </div>
-
-      <Card
-        title={
-          <>
-            <ChartNoAxesCombined size={15} />
-            {fmt.cost ? "费用" : "Token"} 趋势
-          </>
-        }
-        tools={
-          <small>
-            按{unit[s.series_granularity]} · {fmt.cost ? fmt.symbol : "Token"}
-          </small>
-        }
-      >
-        <div className="chart">
-          <ResponsiveContainer width="100%" height="100%">
-            <AreaChart
-              data={points}
-              margin={{ top: 6, right: 8, left: -12, bottom: 0 }}
-            >
-              <defs>
-                <linearGradient id="fade" x1="0" x2="0" y1="0" y2="1">
-                  <stop offset="0%" stopColor="#fa723d" stopOpacity=".24" />
-                  <stop offset="100%" stopColor="#fa723d" stopOpacity=".01" />
-                </linearGradient>
-              </defs>
-              <CartesianGrid
-                vertical={false}
-                stroke="var(--line)"
-                strokeDasharray="3 3"
-              />
-              <XAxis
-                dataKey="label"
-                axisLine={false}
-                tickLine={false}
-                tickMargin={6}
-                minTickGap={22}
-                interval="preserveStartEnd"
-                tick={{ fill: "var(--muted)", fontSize: 10 }}
-              />
-              <YAxis
-                width={54}
-                axisLine={false}
-                tickLine={false}
-                tickMargin={6}
-                tickFormatter={fmt.amount}
-                tick={{ fill: "var(--muted)", fontSize: 10 }}
-              />
-              <Tooltip
-                cursor={{ stroke: "var(--muted)", strokeDasharray: "3" }}
-                content={({ active, payload }) => {
-                  const p = payload?.[0]?.payload;
-                  return active && p ? (
-                    <div className="charttip">
-                      <small>{p.label}</small>
-                      <b>{p.total_tokens.toLocaleString("en-US")} Token</b>
-                      <span>{fmt.money(p.total_cost_usd)}</span>
-                    </div>
-                  ) : null;
-                }}
-              />
-              <Area
-                type="monotone"
-                dataKey="amount"
-                isAnimationActive={false}
-                stroke="var(--accent)"
-                strokeWidth={2.2}
-                fill="url(#fade)"
-                dot={
-                  points.length <= 7
-                    ? { r: 3, fill: "var(--paper)", strokeWidth: 2 }
-                    : false
-                }
-                activeDot={{ r: 4.5, fill: "var(--accent)" }}
-              />
-            </AreaChart>
-          </ResponsiveContainer>
-          {!total && (
-            <div className="absolute inset-0 grid place-items-center muted text-xs pointer-events-none">
-              暂无趋势数据
-            </div>
-          )}
-        </div>
-      </Card>
-
+    <Card
+      title="用量限制"
+      tools={
+        <Button className="flat" onClick={edit}>
+          编辑预算
+        </Button>
+      }
+    >
       <div className="split-grid">
-        <Card
-          title="提供方占比"
-          tools={
-            s.provider !== "all" ? (
-              <Button className="flat" onClick={() => select("all")}>
-                清除
-                <X size={12} />
-              </Button>
-            ) : (
-              <small>点按筛选</small>
-            )
-          }
-        >
-          <Providers s={s} fmt={fmt} select={select} />
-        </Card>
-        <Card title="Token 构成" tools={<small>{short(total)}</small>}>
-          <div className="flex h-2.5 rounded-full overflow-hidden mb-3 gap-0.5 bg-[var(--track)]">
-            {Object.keys(labels).map((k) => (
-              <i
-                key={k}
-                style={{
-                  width: percent(s.breakdown[k] / total),
-                  background: inks[k],
-                }}
-              />
-            ))}
+        {["今日", "本月"].map((title, i) => (
+          <div key={title} className="budget">
+            <b>{title}</b>
+            {[
+              [
+                i ? b.month_cost_usd : b.today_cost_usd,
+                i ? cfg.monthly : cfg.daily,
+              ],
+              [
+                i ? b.month_tokens : b.today_tokens,
+                i ? cfg.monthly_tokens : cfg.daily_tokens,
+              ],
+            ].map(([used, limit], j) => {
+              const show = j ? short : fmt.money;
+              const ratio = limit ? used / limit : 0;
+              return (
+                <div key={j} className="space-y-1.5">
+                  <div className="flex justify-between">
+                    <span>{j ? "Token" : "费用"}</span>
+                    <b>
+                      {show(used)}{" "}
+                      <small>{limit ? "/ " + show(limit) : "未设置上限"}</small>
+                    </b>
+                  </div>
+                  <Bar
+                    ratio={ratio}
+                    color={
+                      ratio > 1
+                        ? "var(--coral)"
+                        : j
+                          ? "var(--azure)"
+                          : "var(--violet)"
+                    }
+                  />
+                  {limit > 0 && (
+                    <small>
+                      {percent(ratio)} · {ratio > 1 ? "已超出 " : "剩余 "}
+                      {show(Math.abs(limit - used))}
+                    </small>
+                  )}
+                </div>
+              );
+            })}
           </div>
-          <div className="grid grid-cols-2 gap-x-4 gap-y-1.5">
-            {Object.entries(labels).map(([k, label]) => (
-              <div key={k} className="flex items-center gap-1.5 text-xs">
-                <i className="dot" style={{ background: inks[k] }} />
-                <span>{label}</span>
-                <small className="ml-auto">{short(s.breakdown[k])}</small>
-              </div>
-            ))}
-          </div>
-        </Card>
+        ))}
       </div>
-    </div>
-  );
-}
-
-export function Details({
-  s,
-  fmt,
-  range,
-  setRange,
-  cost,
-  setCost,
-}: View & {
-  range: string;
-  setRange: (r: string) => void;
-  cost: boolean;
-  setCost: (c: boolean) => void;
-}) {
-  const [mode, setMode] = useState("list");
-  const rows = [...s.by_model].sort((a, b) => fmt.value(b) - fmt.value(a));
-  const total = fmt.cost ? s.headline.total_cost_usd : s.headline.total_tokens;
-
-  return (
-    <div className="stack">
-      <div className="tools">
-        <Seg label="时段" opts={ranges} value={range} onChange={setRange} />
-        <Seg
-          label="指标"
-          value={cost ? "cost" : "token"}
-          opts={{ token: "Token", cost: "费用" }}
-          onChange={(v) => setCost(v === "cost")}
-        />
+      <div className="projection">
+        <span className="flex items-center gap-2">
+          <TrendingUp size={16} />
+          预计月底用量
+        </span>
+        <b>
+          {fmt.money(factor * b.month_cost_usd)} ·{" "}
+          {short(factor * b.month_tokens)} Token
+        </b>
+        <small>根据本月截至数据更新日的日均用量估算。</small>
       </div>
-
-      <Card title="模型排行" tools={<small>{rows.length} 个模型</small>}>
-        {rows.length ? (
-          <div className="overflow-x-auto">
-            <table>
-              <thead>
-                <tr>
-                  <th>模型</th>
-                  <th>Token</th>
-                  <th>费用</th>
-                  <th>占比</th>
-                </tr>
-              </thead>
-              <tbody>
-                {rows.map((r) => (
-                  <tr key={r.model + r.provider}>
-                    <td className="max-w-[140px]">
-                      <div className="flex items-center gap-1.5 truncate">
-                        <i
-                          className="dot shrink-0"
-                          style={{ background: color(r.provider) }}
-                          title={names[r.provider] || r.provider}
-                        />
-                        <span className="truncate" title={r.model}>
-                          {r.model}
-                        </span>
-                      </div>
-                    </td>
-                    <td>{short(r.tokens)}</td>
-                    <td>{fmt.money(r.cost_usd)}</td>
-                    <td>{percent(fmt.value(r) / total)}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        ) : (
-          <p className="muted text-xs py-2">暂无模型数据</p>
-        )}
-      </Card>
-
-      <Card
-        title="每日用量"
-        tools={
-          <Seg
-            opts={{
-              list: <List size={14} aria-label="列表" />,
-              grid: <Grid3x3 size={14} aria-label="热力图" />,
-            }}
-            value={mode}
-            onChange={setMode}
-            label="每日视图"
-          />
-        }
-      >
-        {mode === "grid" ? (
-          <Calendar days={s.heatmap_days} provider={s.provider} fmt={fmt} />
-        ) : s.by_day.length ? (
-          <div className="overflow-x-auto">
-            <table className="days">
-              <thead>
-                <tr>
-                  <th>日期</th>
-                  <th>请求</th>
-                  <th>Token</th>
-                  <th>费用</th>
-                </tr>
-              </thead>
-              <tbody>
-                {s.by_day.map((d) => (
-                  <tr key={d.day}>
-                    <td>{d.day}</td>
-                    <td>{d.requests.toLocaleString("en-US")}</td>
-                    <td>{short(d.tokens)}</td>
-                    <td>{fmt.money(d.cost_usd)}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        ) : (
-          <p className="muted text-xs py-2">暂无每日用量</p>
-        )}
-      </Card>
-    </div>
+    </Card>
   );
 }

@@ -8,33 +8,6 @@ use std::{
 };
 use walkdir::WalkDir;
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
-#[serde(rename_all = "snake_case")]
-pub enum Provider {
-    Antigravity,
-    ClaudeCode,
-    Codex,
-    Dsh,
-}
-impl Provider {
-    pub fn id(self) -> &'static str {
-        match self {
-            Self::Antigravity => "antigravity",
-            Self::ClaudeCode => "claude_code",
-            Self::Codex => "codex",
-            Self::Dsh => "dsh",
-        }
-    }
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Antigravity => "Antigravity",
-            Self::ClaudeCode => "Claude Code",
-            Self::Codex => "Codex",
-            Self::Dsh => "DSH (DeepSeek)",
-        }
-    }
-}
-
 fn basename(path: &Path) -> &str {
     path.file_name()
         .and_then(|v| v.to_str())
@@ -66,6 +39,7 @@ fn is_electron_cache(name: &str) -> bool {
 
 #[derive(Clone, Debug, Default)]
 pub struct EnvDirs {
+    pub use_env_roots: bool,
     pub codex_home: Option<PathBuf>,
     pub local_appdata: Option<PathBuf>,
     pub claude_config_dir: Option<PathBuf>,
@@ -73,8 +47,13 @@ pub struct EnvDirs {
 
 impl EnvDirs {
     pub fn from_env() -> Self {
-        let var = |k| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+        let var = |k| {
+            std::env::var_os(k)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        };
         Self {
+            use_env_roots: true,
             codex_home: var("CODEX_HOME"),
             local_appdata: var("LOCALAPPDATA"),
             claude_config_dir: var("CLAUDE_CONFIG_DIR"),
@@ -133,11 +112,11 @@ fn transcript_rank(path: &Path) -> u8 {
 fn dedup_compressed_siblings(files: &mut BTreeMap<PathBuf, Provider>) {
     let mut best: BTreeMap<(Provider, PathBuf), (u8, PathBuf)> = BTreeMap::new();
     let mut drop = vec![];
-    for (path, &provider) in files.iter() {
-        if !matches!(provider, Provider::Codex | Provider::ClaudeCode) {
+    for (path, provider) in files.iter() {
+        if !matches!(provider.id(), "codex" | "claude_code") {
             continue;
         }
-        let key = (provider, transcript_base_key(path));
+        let key = (provider.clone(), transcript_base_key(path));
         let rank = transcript_rank(path);
         match best.get_mut(&key) {
             Some((best_rank, best_path)) => {
@@ -164,42 +143,55 @@ fn candidate_roots(
     env: &EnvDirs,
     extra_codex: &[PathBuf],
 ) -> (Vec<(PathBuf, Provider, bool)>, Vec<PathBuf>) {
-    use Provider::*;
+    let [ag, codex, claude, dsh] = [
+        Provider::Antigravity,
+        Provider::Codex,
+        Provider::ClaudeCode,
+        Provider::Dsh,
+    ];
     let mut failed_prefixes = vec![];
     let mut roots: Vec<(PathBuf, Provider, bool)> = vec![
         (
             join_parts(home, &[".gemini", "antigravity-cli", "brain"]),
-            Antigravity,
+            ag.clone(),
             false,
         ),
         (
             join_parts(home, &[".gemini", "antigravity", "brain"]),
-            Antigravity,
+            ag.clone(),
             false,
         ),
-        (appdata.join("Antigravity"), Antigravity, true),
-        (join_parts(home, &[".codex", "sessions"]), Codex, false),
+        (appdata.join("Antigravity"), ag.clone(), true),
+        (
+            join_parts(home, &[".codex", "sessions"]),
+            codex.clone(),
+            false,
+        ),
         (
             join_parts(home, &[".codex", "archived_sessions"]),
-            Codex,
+            codex.clone(),
             false,
         ),
-        (join_parts(appdata, &["Codex", "sessions"]), Codex, false),
+        (
+            join_parts(appdata, &["Codex", "sessions"]),
+            codex.clone(),
+            false,
+        ),
         (
             join_parts(appdata, &["Codex", "archived_sessions"]),
-            Codex,
+            codex.clone(),
             false,
         ),
         (
             join_parts(home, &[".claude", "projects"]),
-            ClaudeCode,
+            claude.clone(),
             false,
         ),
-        (join_parts(home, &[".dsh", "sessions"]), Dsh, false),
+        (join_parts(home, &[".dsh", "sessions"]), dsh.clone(), false),
     ];
     if let Some(base) = &env.codex_home {
-        roots.push((base.join("sessions"), Codex, false));
-        roots.push((base.join("archived_sessions"), Codex, false));
+        roots.push((base.join("sessions"), codex.clone(), false));
+        roots.push((base.join("archived_sessions"), codex.clone(), false));
     }
     let mut local_bases = vec![join_parts(home, &["AppData", "Local"])];
     if let Some(p) = &env.local_appdata {
@@ -209,8 +201,8 @@ fn candidate_roots(
     }
     for local in local_bases {
         let base = local.join("Codex");
-        roots.push((base.join("sessions"), Codex, false));
-        roots.push((base.join("archived_sessions"), Codex, false));
+        roots.push((base.join("sessions"), codex.clone(), false));
+        roots.push((base.join("archived_sessions"), codex.clone(), false));
         let packages = local.join("Packages");
         match fs::read_dir(&packages) {
             Ok(entries) => {
@@ -235,8 +227,8 @@ fn candidate_roots(
                             &["LocalCache", "Roaming", "Codex"][..],
                         ] {
                             let c = join_parts(&pkg, sub);
-                            roots.push((c.join("sessions"), Codex, false));
-                            roots.push((c.join("archived_sessions"), Codex, false));
+                            roots.push((c.join("sessions"), codex.clone(), false));
+                            roots.push((c.join("archived_sessions"), codex.clone(), false));
                         }
                     }
                 }
@@ -248,17 +240,26 @@ fn candidate_roots(
         }
     }
     if let Some(claude_home) = &env.claude_config_dir {
-        roots.push((claude_home.join("projects"), ClaudeCode, false));
+        roots.push((claude_home.join("projects"), claude.clone(), false));
     }
     for dir in extra_codex {
         match fs::metadata(dir) {
             Ok(meta) if meta.is_dir() => {
                 let mut found_child = false;
-                for name in ["sessions", "archived_sessions"] {
+                for (name, provider) in [
+                    ("sessions", &codex),
+                    ("archived_sessions", &codex),
+                    (".codex/sessions", &codex),
+                    (".codex/archived_sessions", &codex),
+                    (".dsh/sessions", &dsh),
+                    (".claude/projects", &claude),
+                    (".gemini/antigravity-cli/brain", &ag),
+                    (".gemini/antigravity/brain", &ag),
+                ] {
                     let child = dir.join(name);
                     match fs::metadata(&child) {
                         Ok(m) if m.is_dir() => {
-                            roots.push((child, Codex, false));
+                            roots.push((child, provider.clone(), false));
                             found_child = true;
                         }
                         Ok(_) => {}
@@ -269,7 +270,7 @@ fn candidate_roots(
                     }
                 }
                 if !found_child {
-                    roots.push((dir.clone(), Codex, false));
+                    roots.push((dir.clone(), codex.clone(), false));
                 }
             }
             Ok(_) => {
@@ -325,7 +326,6 @@ pub fn discover_with_diagnostics(
     env: &EnvDirs,
     extra_codex: &[PathBuf],
 ) -> Result<Discovery> {
-    use Provider::*;
     let mut files = BTreeMap::new();
     let mut root_files: Vec<(PathBuf, Provider, Vec<PathBuf>)> = vec![];
     let mut seen_roots = BTreeSet::new();
@@ -340,7 +340,7 @@ pub fn discover_with_diagnostics(
             Ok(true) => {}
         }
         let key = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
-        if !seen_roots.insert((key, provider)) {
+        if !seen_roots.insert((key, provider.clone())) {
             continue;
         }
         let mut matched = vec![];
@@ -363,19 +363,21 @@ pub fn discover_with_diagnostics(
             }
             let path = entry.path();
             let name = basename(path).to_ascii_lowercase();
-            if match provider {
-                Antigravity => {
+            if match provider.id() {
+                "antigravity" => {
                     name == "transcript.jsonl"
                         && basename(parent(path)).eq_ignore_ascii_case("logs")
                         && basename(parent(parent(path))).eq_ignore_ascii_case(".system_generated")
                 }
-                Dsh => [".jsonl", ".zst", ".zstd"]
+                "dsh" => [".jsonl", ".zst", ".zstd"]
                     .iter()
                     .any(|ext| name.ends_with(ext)),
-                Codex | ClaudeCode => is_jsonl_or_zstd(&name),
+                _ => is_jsonl_or_zstd(&name),
             } {
                 let owned = path.to_owned();
-                files.insert(owned.clone(), provider);
+                files
+                    .entry(owned.clone())
+                    .or_insert_with(|| provider.clone());
                 matched.push(owned);
             }
         }
@@ -387,7 +389,10 @@ pub fn discover_with_diagnostics(
         .map(|(root, provider, matched)| RootHit {
             path: root.to_string_lossy().into_owned(),
             provider,
-            files: matched.into_iter().filter(|p| files.contains_key(p)).count(),
+            files: matched
+                .into_iter()
+                .filter(|p| files.contains_key(p))
+                .count(),
         })
         .collect();
     Ok(Discovery {
@@ -442,7 +447,7 @@ fn nonempty(v: &Value) -> bool {
     v.as_object().is_some_and(|obj| !obj.is_empty())
 }
 
-fn event(
+pub(crate) fn event(
     provider: Provider,
     ts: DateTime<Utc>,
     session: &str,
@@ -473,11 +478,14 @@ fn event(
 }
 
 pub fn parse(path: &Path, provider: Provider) -> Result<Vec<Bucket>> {
+    parse_compatible(path, provider).map(|(rows, _)| rows)
+}
+
+pub(crate) fn parse_compatible(path: &Path, provider: Provider) -> Result<(Vec<Bucket>, bool)> {
+    let mut compatibility = provider == Provider::Antigravity;
     let file = File::open(path)?;
     let source: Box<dyn Read> =
-        if matches!(provider, Provider::Dsh | Provider::Codex | Provider::ClaudeCode)
-            && is_zstd_path(path)
-        {
+        if matches!(provider.id(), "dsh" | "codex" | "claude_code") && is_zstd_path(path) {
             Box::new(zstd::Decoder::new(file)?)
         } else {
             Box::new(file)
@@ -491,7 +499,12 @@ pub fn parse(path: &Path, provider: Provider) -> Result<Vec<Bucket>> {
     } else {
         raw_stem
     };
-    let mut session = stem.to_owned();
+    let mut session = if provider == Provider::Dsh {
+        basename(parent(path))
+    } else {
+        stem
+    }
+    .to_owned();
     let mut model = String::from("codex-unknown");
     let mut model_from_turn = false;
     let mut prev: Option<[u64; 6]> = None;
@@ -522,8 +535,8 @@ pub fn parse(path: &Path, provider: Provider) -> Result<Vec<Bucket>> {
             continue;
         };
         let p = &r["payload"];
-        match (provider, r["type"].as_str().unwrap_or("")) {
-            (Provider::Antigravity, "PLANNER_RESPONSE") => {
+        match (provider.id(), r["type"].as_str().unwrap_or("")) {
+            ("antigravity", "PLANNER_RESPONSE") => {
                 let Some(ts) = utc(&r["created_at"]) else {
                     continue;
                 };
@@ -534,7 +547,7 @@ pub fn parse(path: &Path, provider: Provider) -> Result<Vec<Bucket>> {
                     logs
                 };
                 add(event(
-                    provider,
+                    provider.clone(),
                     ts,
                     basename(dir),
                     name(&r["model"], "unknown"),
@@ -550,7 +563,14 @@ pub fn parse(path: &Path, provider: Provider) -> Result<Vec<Bucket>> {
                     ],
                 ))?;
             }
-            (Provider::Codex, "session_meta") => {
+            ("codex", "session_meta") => {
+                if p["originator"]
+                    .as_str()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("openclaw"))
+                {
+                    // Tokscale attributes this mirror to its OpenClaw session.
+                    return Ok((vec![], false));
+                }
                 let sid = if p["id"].is_string() {
                     &p["id"]
                 } else {
@@ -558,20 +578,20 @@ pub fn parse(path: &Path, provider: Provider) -> Result<Vec<Bucket>> {
                 };
                 session = name(sid, &session).into();
             }
-            (Provider::Codex, "world_state") if !model_from_turn => {
+            ("codex", "world_state") if !model_from_turn => {
                 let ws_model = name(&p["state"]["model"], "");
                 if !ws_model.is_empty() {
                     model = ws_model.into();
                 }
             }
-            (Provider::Codex, "turn_context") => {
+            ("codex", "turn_context") => {
                 let turn_model = name(&p["model"], "");
                 if !turn_model.is_empty() {
                     model = turn_model.into();
                     model_from_turn = true;
                 }
             }
-            (Provider::Codex, "token_usage_record") => {
+            ("codex", "token_usage_record") => {
                 let u = &p["usage"];
                 let Some(ts) = utc(&r["timestamp"]) else {
                     continue;
@@ -587,7 +607,7 @@ pub fn parse(path: &Path, provider: Provider) -> Result<Vec<Bucket>> {
                 let [input, read, write, reason, out, _] = codex_counts(u);
                 if [input, read, write, reason, out].iter().any(|&v| v > 0) {
                     codex_records.push(event(
-                        provider,
+                        provider.clone(),
                         ts,
                         name(&p["session_id"], &session),
                         name(&p["model"], &model),
@@ -601,13 +621,18 @@ pub fn parse(path: &Path, provider: Provider) -> Result<Vec<Bucket>> {
                     ));
                 }
             }
-            (Provider::Codex, "event_msg") if p["type"] == "token_count" => {
+            ("codex", "event_msg") if p["type"] == "token_count" => {
                 let info = &p["info"];
-                let ev_model = [&info["model"], &info["model_name"], &info["model_info"]["slug"], &p["model"]]
-                    .into_iter()
-                    .map(|v| name(v, ""))
-                    .find(|s| !s.is_empty())
-                    .unwrap_or(&model);
+                let ev_model = [
+                    &info["model"],
+                    &info["model_name"],
+                    &info["model_info"]["slug"],
+                    &p["model"],
+                ]
+                .into_iter()
+                .map(|v| name(v, ""))
+                .find(|s| !s.is_empty())
+                .unwrap_or(&model);
                 let (total, last) = (&info["total_token_usage"], &info["last_token_usage"]);
                 // Even an undated sample advances the cumulative baseline.
                 let delta = if nonempty(total) {
@@ -633,7 +658,7 @@ pub fn parse(path: &Path, provider: Provider) -> Result<Vec<Bucket>> {
                     let [input, read, write, reason, out, _] = delta;
                     codex_events += 1;
                     add(event(
-                        provider,
+                        provider.clone(),
                         ts,
                         &session,
                         ev_model,
@@ -647,7 +672,7 @@ pub fn parse(path: &Path, provider: Provider) -> Result<Vec<Bucket>> {
                     ))?;
                 }
             }
-            (Provider::ClaudeCode, "assistant") => {
+            ("claude_code", "assistant") => {
                 let m = &r["message"];
                 let u = &m["usage"];
                 let Some(ts) = utc(&r["timestamp"]) else {
@@ -657,6 +682,7 @@ pub fn parse(path: &Path, provider: Provider) -> Result<Vec<Bucket>> {
                     continue;
                 }
                 let (id, req) = (mid(&m["id"]), mid(&r["requestId"]));
+                compatibility |= id.is_none() && req.is_some();
                 let key = id
                     .and_then(|s| ids.get(s))
                     .or_else(|| req.and_then(|s| requests.get(s)))
@@ -669,7 +695,7 @@ pub fn parse(path: &Path, provider: Provider) -> Result<Vec<Bucket>> {
                     requests.insert(s.to_owned(), key);
                 }
                 let b = event(
-                    provider,
+                    provider.clone(),
                     ts,
                     name(&r["sessionId"], stem),
                     name(&m["model"], "claude-unknown"),
@@ -688,7 +714,10 @@ pub fn parse(path: &Path, provider: Provider) -> Result<Vec<Bucket>> {
                     messages.insert(key, b);
                 }
             }
-            (Provider::Dsh, "assistant/message") => {
+            ("dsh", "session") => {
+                session = name(&r["id"], &session).to_owned();
+            }
+            ("dsh", "assistant/message") => {
                 let data = &r["data"];
                 let u = &data["usage"];
                 let m = &data["message"];
@@ -706,12 +735,13 @@ pub fn parse(path: &Path, provider: Provider) -> Result<Vec<Bucket>> {
                     continue;
                 };
                 if !seen.insert(id.to_string()) {
+                    compatibility = true;
                     continue;
                 }
                 add(event(
-                    provider,
+                    provider.clone(),
                     ts,
-                    basename(parent(path)),
+                    &session,
                     name(&m["source"]["model"], "deepseek-unknown"),
                     [
                         count(&u["inputTokens"]),
@@ -733,5 +763,7 @@ pub fn parse(path: &Path, provider: Provider) -> Result<Vec<Bucket>> {
     for b in messages.into_values() {
         add(b)?;
     }
-    Ok(buckets(totals))
+    compatibility |= provider == Provider::Codex
+        && (totals.values().any(|c| c.cache_write > 0) || codex_events == 0);
+    Ok((buckets(totals), compatibility))
 }

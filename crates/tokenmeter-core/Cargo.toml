@@ -1,6 +1,6 @@
 [package]
 name = "tokenmeter-core"
-version = "2.0.2"
+version = "3.0.0"
 edition = "2021"
 
 [dependencies]
@@ -13,3 +13,4 @@ zstd = "0.13"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "blocking", "json"] }
 url = "2"
 tempfile = "3"
+tokscale-core = { git = "https://github.com/junhoyeo/tokscale", tag = "v4.29.0" }

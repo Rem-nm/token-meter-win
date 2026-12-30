@@ -553,7 +553,10 @@ fn resilient_scan_skips_bad_file_without_blocking_codex() {
         .unwrap();
     assert_eq!(second.skipped.len(), 1);
     assert_eq!(second.discovered.get(&Provider::Codex), Some(&1));
-    assert!(second.rows.iter().any(|b| b.key.provider == Provider::Codex));
+    assert!(second
+        .rows
+        .iter()
+        .any(|b| b.key.provider == Provider::Codex));
     assert!(second.rows.iter().any(|b| b.key.provider == Provider::Dsh));
 }
 
@@ -699,7 +702,11 @@ fn codex_zstd_rollout_dedup_and_world_state_model() {
     write(home, ".codex/sessions/2026/12/30/dup.jsonl.zstd", &codex());
     // 2b) Compressed-only pair `.jsonl.zst` + `.jsonl.zstd` must also be deduplicated.
     write(home, ".codex/sessions/2026/12/30/onlyz.jsonl.zst", &codex());
-    write(home, ".codex/sessions/2026/12/30/onlyz.jsonl.zstd", &codex());
+    write(
+        home,
+        ".codex/sessions/2026/12/30/onlyz.jsonl.zstd",
+        &codex(),
+    );
     // 3) Compressed Claude Code transcript `.jsonl.zst`.
     write(home, ".claude/projects/demo/chat.jsonl.zst", &claude());
 
@@ -737,4 +744,247 @@ fn codex_zstd_rollout_dedup_and_world_state_model() {
         .find(|b| b.key.provider == Provider::Codex && b.key.model == "gpt-6")
         .unwrap();
     assert_eq!(dup.counts.requests, 10);
+}
+
+#[test]
+fn providers_preserve_wire_ids_and_cover_the_registry() {
+    for client in tokscale_core::ClientId::iter() {
+        let p = Provider::new(client.as_str());
+        assert!(!p.display_name().is_empty());
+        assert_eq!(json!(p), p.id());
+    }
+    for (alias, expected) in [
+        (" Codex-CLI ", "codex"),
+        ("Claude", "claude_code"),
+        ("claude-desktop", "claude_code"),
+        ("Claude-Code", "claude_code"),
+        ("ANTIGRAVITY-EXTENSION", "antigravity"),
+        ("antigravity-cli", "antigravity"),
+        ("DSH", "dsh"),
+    ] {
+        assert_eq!(
+            serde_json::from_value::<Provider>(json!(alias))
+                .unwrap()
+                .id(),
+            expected
+        );
+    }
+    assert_eq!(
+        Provider::new("next_client-X").display_name(),
+        "Next Client X"
+    );
+}
+
+#[test]
+fn local_platforms_diagnostics_and_deletion_safety() {
+    fn write(home: &Path, file: &str, data: &[Value]) -> PathBuf {
+        let path = home.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, format!("{}\n", data[0])).unwrap();
+        path
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let gemini = write(
+        home,
+        ".gemini/tmp/project/chats/session-1.json",
+        &[json!({
+            "sessionId":"gem","projectHash":"project","startTime":TS,"lastUpdated":TS,
+            "messages":[{"id":"a","timestamp":TS,"type":"gemini","model":"gemini-2.0-flash","tokens":{"input":10,"output":5,"cached":0,"thoughts":0,"tool":0,"total":15}}]
+        })],
+    );
+    write(
+        home,
+        ".local/share/opencode/storage/message/ses_1/msg_1.json",
+        &[json!({
+            "id":"msg_1","sessionID":"ses_1","role":"assistant","modelID":"claude-sonnet-4","providerID":"anthropic",
+            "tokens":{"input":10,"output":5,"reasoning":0,"cache":{"read":0,"write":0}},"time":{"created":1798387872000i64}
+        })],
+    );
+    write(
+        home,
+        ".qwen/projects/test/chats/run.jsonl",
+        &[
+            json!({"type":"assistant","model":"qwen3.5-plus","timestamp":TS,
+        "sessionId":"q","usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":5,"cachedContentTokenCount":0}}),
+        ],
+    );
+    write(
+        home,
+        ".kimi/sessions/test/k/wire.jsonl",
+        &[
+            json!({"timestamp":1798387872.0,"message":{"type":"StatusUpdate","payload":{
+        "token_usage":{"input_other":10,"output":5,"input_cache_read":0,"input_cache_creation":0},"message_id":"a"}}}),
+        ],
+    );
+    for ext in ["rooveterinaryinc.roo-cline", "saoudrizwan.claude-dev"] {
+        write(
+            home,
+            &format!(".config/Code/User/globalStorage/{ext}/tasks/task/ui_messages.json"),
+            &[json!([{
+                "type":"say","say":"api_req_started","ts":TS,"text":json!({"tokensIn":10,"tokensOut":5,"apiProtocol":"anthropic"}).to_string()
+            }])],
+        );
+    }
+    let mut state = State::default();
+    let scan = |s: &mut State| {
+        s.scan_resilient(home, home, &EnvDirs::default(), &[], false)
+            .unwrap()
+    };
+    let result = scan(&mut state);
+    for id in ["gemini", "opencode", "qwen", "kimi", "roocode", "cline"] {
+        let platform = result
+            .platforms
+            .iter()
+            .find(|p| p.provider.id() == id)
+            .unwrap_or_else(|| panic!("{id}: {:?}", result.platforms));
+        assert_eq!(
+            (platform.files, platform.buckets),
+            (1, 1),
+            "{id}: {:?}",
+            result.rows
+        );
+        assert!(platform
+            .roots
+            .iter()
+            .any(|r| Path::new(r).starts_with(home)));
+        let row = result
+            .rows
+            .iter()
+            .find(|r| r.key.provider.id() == id)
+            .unwrap();
+        assert_eq!(
+            (row.counts.uncached_input, row.counts.other_output),
+            (10, 5),
+            "{id}"
+        );
+    }
+    let path = home.join("state.json");
+    let server = "https://usage.example.com";
+    state
+        .upload(&path, server, "win-pc", false, |_, _| Ok(()))
+        .unwrap();
+    fs::write(&gemini, b"{").unwrap();
+    assert_eq!(scan(&mut state).rows, result.rows);
+    assert_eq!(
+        state
+            .upload(&path, server, "win-pc", false, |_, _| panic!())
+            .unwrap(),
+        0
+    );
+    fs::remove_file(gemini).unwrap();
+    assert!(scan(&mut state).skipped.is_empty());
+    assert_eq!(
+        state
+            .upload(&path, server, "win-pc", false, |body, _| {
+                let v: Value = serde_json::from_slice(&body)?;
+                assert_eq!(v["buckets"][0]["provider"], "gemini");
+                assert_eq!(v["buckets"][0]["requests"], 0);
+                Ok(())
+            })
+            .unwrap(),
+        1
+    );
+}
+
+#[test]
+fn overlapping_standard_extra_and_msix_sessions_count_once() {
+    let temp = tempfile::tempdir().unwrap();
+    let h = temp.path();
+    let mut event = sample(1, 1);
+    for field in ["last_token_usage", "total_token_usage"] {
+        event["payload"]["info"][field]["cache_write_input_tokens"] = json!(0);
+    }
+    let rows = [
+        json!({"type":"session_meta","payload":{"id":"shared"}}),
+        json!({"type":"turn_context","payload":{"model":"gpt-6"}}),
+        event,
+    ];
+    for file in [
+        ".codex/sessions/a.jsonl",
+        "custom/sessions/b.jsonl",
+        "custom/sessions/a.jsonl",
+        "AppData/Local/Packages/OpenAI.Codex_a/LocalCache/UserProfile/.codex/sessions/c.jsonl.zst",
+    ] {
+        write(h, file, &rows);
+    }
+    let extras = [
+        h.join(".codex"),
+        h.join("custom"),
+        h.join("custom/sessions"),
+    ];
+    let mut state = State::default();
+    let report = state
+        .scan_resilient(h, h, &EnvDirs::default(), &extras, true)
+        .unwrap();
+    assert_eq!(report.rows.len(), 1);
+    assert_eq!(report.rows[0].counts.requests, 1);
+    assert_eq!(report.rows[0].counts.uncached_input, 6);
+}
+
+#[test]
+fn incomplete_scan_defers_pending_and_acknowledged_deletions() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let path = home.join("state.json");
+    let server = "https://usage.example.com";
+    let extra = home.join("offline");
+    let log = write(home, AG, &[ag(4)]);
+    let mut state = State::default();
+    state
+        .scan_with_env(home, home, &EnvDirs::default(), true)
+        .unwrap();
+    state
+        .upload(&path, server, "sent", false, |_, _| Ok(()))
+        .unwrap();
+    assert!(state
+        .upload(&path, server, "pending", false, |_, _| anyhow::bail!(
+            "interrupted"
+        ))
+        .is_err());
+    fs::remove_file(log).unwrap();
+    write(home, ".codex/sessions/healthy.jsonl", &codex());
+    let mut state = State::load(&path).unwrap();
+    let scan = |s: &mut State| {
+        s.scan_resilient(
+            home,
+            home,
+            &EnvDirs::default(),
+            std::slice::from_ref(&extra),
+            false,
+        )
+        .unwrap()
+    };
+    assert!(!scan(&mut state).skipped.is_empty());
+    for destination in ["sent", "pending"] {
+        assert_eq!(
+            state
+                .upload(&path, server, destination, false, |body, n| {
+                    let v: Value = serde_json::from_slice(&body)?;
+                    assert_eq!(n, 1);
+                    assert_eq!(v["buckets"][0]["provider"], "codex");
+                    assert_eq!(v["buckets"][0]["requests"], 5);
+                    Ok(())
+                })
+                .unwrap(),
+            1
+        );
+    }
+    fs::create_dir(&extra).unwrap();
+    let mut state = State::load(&path).unwrap();
+    assert!(scan(&mut state).skipped.is_empty());
+    for destination in ["sent", "pending"] {
+        assert_eq!(
+            state
+                .upload(&path, server, destination, false, |body, n| {
+                    let v: Value = serde_json::from_slice(&body)?;
+                    assert_eq!(n, 1);
+                    assert_eq!(v["buckets"][0]["provider"], "antigravity");
+                    assert_eq!(v["buckets"][0]["requests"], 0);
+                    Ok(())
+                })
+                .unwrap(),
+            1
+        );
+    }
 }

@@ -1,14 +1,19 @@
 //! Local accounting, independent of the desktop runtime.
+mod pricing;
+pub use pricing::refresh_prices;
 mod collect;
+mod engine;
+mod provider;
+pub use provider::Provider;
 mod remote;
 mod state;
 mod summary;
 pub use collect::{
     discover, discover_with_diagnostics, discover_with_extra, parse, watch_roots, Discovery,
-    EnvDirs, Provider, RootHit,
+    EnvDirs, RootHit,
 };
 pub use remote::{batches, endpoint, live_rate, live_rate_from, Remote, MAX_BATCH, MAX_BODY};
-pub use state::{save_json, ScanReport, State};
+pub use state::{save_json, PlatformHit, ScanReport, State};
 pub use summary::{default_rate, summary};
 
 use anyhow::{ensure, Result};

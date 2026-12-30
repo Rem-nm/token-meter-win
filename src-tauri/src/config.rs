@@ -14,7 +14,11 @@ pub struct Config {
     pub monthly: f64,
     pub rate: f64,
     pub auto_rate: bool,
-    pub extra_codex_dir: String,
+    #[serde(skip_serializing)]
+    extra_codex_dir: String,
+    pub extra_dirs: Vec<String>,
+    pub daily_tokens: u64,
+    pub monthly_tokens: u64,
     pub theme: String,
     pub currency: String,
     pub show_on_start: bool,
@@ -33,6 +37,9 @@ impl Default for Config {
             rate: default_rate(),
             auto_rate: true,
             extra_codex_dir: String::new(),
+            extra_dirs: vec![],
+            daily_tokens: 0,
+            monthly_tokens: 0,
             theme: "system".into(),
             currency: "USD".into(),
             show_on_start: false,
@@ -40,6 +47,17 @@ impl Default for Config {
             top: true,
             opacity: 0.96,
         }
+    }
+}
+impl Config {
+    pub fn migrate(&mut self) {
+        self.extra_dirs
+            .push(std::mem::take(&mut self.extra_codex_dir));
+        let mut seen = std::collections::BTreeSet::new();
+        self.extra_dirs.retain_mut(|dir| {
+            *dir = dir.trim().to_owned();
+            !dir.is_empty() && seen.insert(dir.clone())
+        });
     }
 }
 fn entry(server: &str) -> Result<Entry> {
@@ -65,7 +83,7 @@ pub fn save(app: &AppHandle, mut cfg: Config, token: &str) -> Result<()> {
             && cfg.rate > 0.,
         "请检查同步间隔、透明度、预算和汇率"
     );
-    cfg.extra_codex_dir = cfg.extra_codex_dir.trim().to_owned();
+    cfg.migrate();
     let runtime = app.state::<Runtime>();
     let mut current = runtime.config.lock().unwrap();
     if !cfg.server.is_empty() {

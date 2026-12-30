@@ -13,7 +13,10 @@ static PRICES: LazyLock<Pricing> =
 pub fn default_rate() -> f64 {
     PRICES.usd_cny_rate
 }
-fn rates(model: &str) -> [f64; 4] {
+pub(crate) fn rates(model: &str) -> [f64; 4] {
+    if let Some(price) = pricing::lookup(model) {
+        return price;
+    }
     let name = model.rsplit('/').next().unwrap_or("").to_lowercase();
     PRICES
         .models
@@ -178,20 +181,23 @@ pub fn summary(
             Duration::days(1)
         };
     }
-    let mut sessions: BTreeMap<Provider, BTreeSet<&String>> = BTreeMap::new();
+    let mut sessions: BTreeMap<&Provider, BTreeSet<&String>> = BTreeMap::new();
     let mut models = BTreeMap::<_, Metric>::new();
     let mut days = BTreeMap::<_, Metric>::new();
     let mut providers = BTreeMap::<_, Metric>::new();
     let [mut daily, mut monthly, mut total] = std::array::from_fn(|_| Metric::default());
     let mut saved = 0.;
+    let mut model_rates = BTreeMap::new();
     let mut breakdown = [0u128; 5];
     for (time, b) in filtered {
         if time < heat_start {
             continue;
         }
-        let p = b.key.provider;
+        let p = &b.key.provider;
         let c = &b.counts;
-        let [base, read, write, out] = rates(&b.key.model);
+        let [base, read, write, out] = *model_rates
+            .entry(&b.key.model)
+            .or_insert_with(|| rates(&b.key.model));
         let cost = (c.uncached_input as f64 * base
             + c.cache_read as f64 * read
             + c.cache_write as f64 * write
@@ -211,8 +217,8 @@ pub fn summary(
         let point = series.get_mut(&axis(time, gran, multi).0).unwrap();
         point.total_tokens += c.tokens();
         point.total_cost_usd += cost;
-        *point.by_provider_tokens.entry(p).or_default() += c.tokens();
-        *point.by_provider_cost_usd.entry(p).or_default() += cost;
+        *point.by_provider_tokens.entry(p.clone()).or_default() += c.tokens();
+        *point.by_provider_cost_usd.entry(p.clone()).or_default() += cost;
         sessions.entry(p).or_default().extend(&c.session_ids);
         total.add(c, cost);
         providers.entry(p).or_default().add(c, cost);
@@ -231,7 +237,7 @@ pub fn summary(
     let providers: Vec<_> = ranked
         .into_iter()
         .map(|(p, m)| {
-            json!({"id":p,"name":p.name(),"sessions":sessions[&p].len(),
+            json!({"id":p,"name":p.display_name(),"sessions":sessions[p].len(),
         "tokens":m.tokens,"share":ratio(m.tokens as f64,total.tokens as f64),"cost_usd":m.cost_usd})
         })
         .collect();

@@ -67,3 +67,21 @@ test("emptySummary returns clean zero baseline without demo data", () => {
   assert.equal(s.by_model.length, 0);
   assert.equal(typeof data.preview, "undefined");
 });
+
+test("chart selects six by token volume and keeps an active platform", () => {
+  const s = data.emptySummary("win-pc", 1);
+  s.headline.providers = Array.from({ length: 8 }, (_, tokens) => ({
+    id: String(tokens), tokens, cost_usd: 10 - tokens,
+  }));
+  assert.deepEqual(data.chartIds(s), ["7", "6", "5", "4", "3", "2"]);
+  s.provider = "1";
+  assert.deepEqual(data.chartIds(s), ["1"]);
+  assert.equal(data.color("codex"), "var(--ink)");
+  assert.ok(data.color("new-agent").includes("light-dark"));
+});
+
+test("projection follows the UTC+8 calendar including leap years", () => {
+  assert.equal(data.projectionFactor("2024-01-31T16:00:00Z"), 29);
+  assert.equal(data.projectionFactor("2024-02-29T15:59:59Z"), 1);
+  assert.equal(data.projectionFactor("2024-02-29T16:00:00Z"), 31);
+});

@@ -18,7 +18,7 @@ pub fn save_json(path: &Path, value: &impl Serialize) -> Result<()> {
     Ok(())
 }
 
-const PARSER_VERSION: u32 = 3;
+const PARSER_VERSION: u32 = 4;
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Snapshot {
@@ -27,6 +27,8 @@ struct Snapshot {
     provider: Provider,
     #[serde(default)]
     parser_version: u32,
+    #[serde(default)]
+    compatibility: bool,
     rows: Vec<Bucket>,
 }
 fn stamp(path: &Path) -> Result<(u128, u64)> {
@@ -42,9 +44,19 @@ struct Destination {
     pending: BTreeSet<Key>,
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct PlatformHit {
+    pub provider: Provider,
+    pub display_name: String,
+    pub files: usize,
+    pub buckets: usize,
+    pub roots: Vec<String>,
+}
+
 #[derive(Debug, Default)]
 pub struct ScanReport {
     pub rows: Vec<Bucket>,
+    pub platforms: Vec<PlatformHit>,
     pub discovered: BTreeMap<Provider, usize>,
     pub roots: Vec<RootHit>,
     pub skipped: Vec<String>,
@@ -53,6 +65,14 @@ pub struct ScanReport {
 #[derive(Default, Serialize, Deserialize)]
 pub struct State {
     files: BTreeMap<PathBuf, Snapshot>,
+    #[serde(default)]
+    merged: Option<Vec<Bucket>>,
+    #[serde(default)]
+    sources: engine::Sources,
+    #[serde(default)]
+    incomplete: bool,
+    #[serde(default)]
+    extra_dirs: Vec<PathBuf>,
     destinations: BTreeMap<String, Destination>,
 }
 impl State {
@@ -65,7 +85,11 @@ impl State {
         ))?)
     }
     pub fn totals(&self) -> Result<Vec<Bucket>> {
+        if let Some(rows) = &self.merged {
+            return Ok(rows.clone());
+        }
         let mut totals = Totals::new();
+
         for file in self.files.values() {
             for row in &file.rows {
                 totals
@@ -87,147 +111,253 @@ impl State {
         env: &EnvDirs,
         full: bool,
     ) -> Result<Vec<Bucket>> {
-        let mut next = BTreeMap::new();
-        for (path, provider) in discover_with_extra(home, appdata, env, &[])? {
-            let (mtime_ns, size) = stamp(&path)?;
-            if let Some(old) = self.files.get(&path).filter(|s| {
-                !full
-                    && s.parser_version == PARSER_VERSION
-                    && (s.mtime_ns, s.size, s.provider) == (mtime_ns, size, provider)
-            }) {
-                next.insert(path, old.clone());
-                continue;
-            }
-            let rows = parse(&path, provider)?;
-            ensure!(
-                stamp(&path)? == (mtime_ns, size),
-                "日志正在写入，请稍后重试"
-            );
-            next.insert(
-                path,
-                Snapshot {
-                    mtime_ns,
-                    size,
-                    provider,
-                    parser_version: PARSER_VERSION,
-                    rows,
-                },
-            );
-        }
-        let old = std::mem::replace(&mut self.files, next);
-        self.totals().inspect_err(|_| self.files = old)
+        Ok(self.scan_inner(home, appdata, env, &[], full, true)?.rows)
     }
 
-    /// Per-file resilient scan: if a single file or directory is locked, mid-write,
-    /// or temporarily inaccessible (e.g. disconnected WSL UNC path), keep prior snapshots
-    /// instead of emitting false zero-deletions or blocking healthy files.
     pub fn scan_resilient(
         &mut self,
         home: &Path,
         appdata: &Path,
         env: &EnvDirs,
-        extra_codex: &[PathBuf],
+        extra: &[PathBuf],
         full: bool,
     ) -> Result<ScanReport> {
+        self.scan_inner(home, appdata, env, extra, full, false)
+    }
+
+    fn scan_inner(
+        &mut self,
+        home: &Path,
+        appdata: &Path,
+        env: &EnvDirs,
+        extra: &[PathBuf],
+        full: bool,
+        strict: bool,
+    ) -> Result<ScanReport> {
+        let discovery = discover_with_diagnostics(home, appdata, env, extra)?;
         let mut next = BTreeMap::new();
-        let mut discovered = BTreeMap::new();
-        let mut skipped = vec![];
-        let discovery = discover_with_diagnostics(home, appdata, env, extra_codex)?;
-        let preserve_prev = |old_files: &BTreeMap<PathBuf, Snapshot>,
-                             next: &mut BTreeMap<PathBuf, Snapshot>,
-                             path: &Path,
-                             provider: Provider| {
-            if let Some(old) = old_files.get(path) {
-                next.insert(path.to_path_buf(), old.clone());
-                return;
-            }
-            if matches!(provider, Provider::Codex | Provider::ClaudeCode) {
-                let base = collect::transcript_base_key(path);
-                if let Some((sib_path, sib_snap)) = old_files.iter().find(|(p, s)| {
-                    s.provider == provider && collect::transcript_base_key(p) == base
-                }) {
-                    next.insert(sib_path.clone(), sib_snap.clone());
-                }
-            }
-        };
+        let mut skipped: Vec<_> = discovery
+            .failed_prefixes
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
+        let mut failed = BTreeSet::new();
         for (path, provider) in &discovery.files {
-            *discovered.entry(*provider).or_insert(0) += 1;
-            let Ok((mtime_ns, size)) = stamp(path) else {
-                preserve_prev(&self.files, &mut next, path, *provider);
-                skipped.push(
-                    path.file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("unknown")
-                        .to_owned(),
-                );
-                continue;
-            };
-            if let Some(old) = self.files.get(path).filter(|s| {
-                !full
-                    && s.parser_version == PARSER_VERSION
-                    && (s.mtime_ns, s.size, s.provider) == (mtime_ns, size, *provider)
-            }) {
-                next.insert(path.clone(), old.clone());
-                continue;
-            }
-            let parsed = parse(path, *provider).and_then(|rows| {
+            let read = || -> Result<Snapshot> {
+                let (mtime_ns, size) = stamp(path)?;
+                if let Some(old) = self.files.get(path).filter(|s| {
+                    !full
+                        && s.parser_version == PARSER_VERSION
+                        && s.provider == *provider
+                        && (s.mtime_ns, s.size) == (mtime_ns, size)
+                }) {
+                    return Ok(old.clone());
+                }
+                let (rows, compatibility) = collect::parse_compatible(path, provider.clone())?;
                 ensure!(
-                    stamp(path)? == (mtime_ns, size),
-                    "日志正在写入，请稍后重试"
+                    !rows.is_empty() || !self.files.get(path).is_some_and(|s| !s.rows.is_empty()),
+                    "日志暂时无法解析"
                 );
-                Ok(rows)
-            });
-            match parsed {
-                Ok(rows) => {
-                    next.insert(
-                        path.clone(),
-                        Snapshot {
-                            mtime_ns,
-                            size,
-                            provider: *provider,
-                            parser_version: PARSER_VERSION,
-                            rows,
-                        },
-                    );
+                ensure!(stamp(path)? == (mtime_ns, size), "日志正在写入，请稍后重试");
+                Ok(Snapshot {
+                    mtime_ns,
+                    size,
+                    compatibility,
+                    provider: provider.clone(),
+                    parser_version: PARSER_VERSION,
+                    rows,
+                })
+            };
+            match read() {
+                Ok(snapshot) => {
+                    next.insert(path.clone(), snapshot);
                 }
+                Err(e) if strict => return Err(e),
                 Err(_) => {
-                    preserve_prev(&self.files, &mut next, path, *provider);
-                    skipped.push(
-                        path.file_name()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("unknown")
-                            .to_owned(),
-                    );
+                    skipped.push(path.display().to_string());
+                    failed.insert(provider.clone());
                 }
             }
         }
-        // Retain prior snapshots under directories that failed traversal/access so
-        // transient mount/permission issues never send zero-replacement deletions.
-        if !discovery.failed_prefixes.is_empty() {
-            for (old_path, old_snap) in &self.files {
-                if !next.contains_key(old_path)
-                    && discovery
-                        .failed_prefixes
-                        .iter()
-                        .any(|prefix| old_path.starts_with(prefix))
+        let mut engine = engine::scan(home, env, extra, &discovery)?;
+        for (provider, paths) in &engine.sources {
+            for path in paths {
+                if std::fs::File::open(path).is_err() && !path.is_dir() {
+                    failed.insert(provider.clone());
+                }
+            }
+        }
+        // An omitted path is only a deletion when the filesystem confirms it.
+        for (provider, paths) in &self.sources {
+            for path in paths {
+                // Removing a root in Settings deliberately retires its sources.
+                if self.extra_dirs.iter().any(|d| path.starts_with(d))
+                    && !extra.iter().any(|d| path.starts_with(d))
                 {
-                    next.insert(old_path.clone(), old_snap.clone());
-                    skipped.push(
-                        old_path
-                            .file_name()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("unknown")
-                            .to_owned(),
-                    );
+                    continue;
+                }
+                if discovery
+                    .failed_prefixes
+                    .iter()
+                    .any(|p| path.starts_with(p))
+                    || (!engine
+                        .sources
+                        .get(provider)
+                        .is_some_and(|s| s.contains(path))
+                        && !matches!(path.try_exists(), Ok(false))
+                        && !discovery.files.keys().any(|p| {
+                            collect::transcript_base_key(p) == collect::transcript_base_key(path)
+                        }))
+                {
+                    failed.insert(provider.clone());
                 }
             }
         }
-        let old = std::mem::replace(&mut self.files, next);
-        let rows = self.totals().inspect_err(|_| self.files = old)?;
+        for (path, snap) in &self.files {
+            if discovery
+                .failed_prefixes
+                .iter()
+                .any(|p| path.starts_with(p))
+            {
+                failed.insert(snap.provider.clone());
+            }
+        }
+        failed.extend(engine.failed);
+        let mut totals = Totals::new();
+
+        let mut claimed = BTreeSet::new();
+        // Tokscale identifies Claude and Codex files by stem. Preserve the v2
+        // session ID on the wire and give standard roots first claim on copies.
+        let supplemental = |path: &Path| {
+            extra.iter().any(|dir| path.starts_with(dir))
+                || path.components().any(|part| {
+                    part.as_os_str()
+                        .to_string_lossy()
+                        .to_ascii_lowercase()
+                        .starts_with("openai.codex")
+                })
+        };
+        let mut ordered: Vec<_> = next.iter().collect();
+        ordered.sort_by_key(|(path, _)| supplemental(path));
+        for (path, snap) in ordered {
+            let ids: BTreeSet<_> = snap
+                .rows
+                .iter()
+                .flat_map(|r| r.counts.session_ids.iter().cloned())
+                .collect();
+            if ids.is_empty() {
+                continue;
+            }
+            let key = |id: String| (snap.provider.clone(), id);
+            let mut upstream = None;
+            if matches!(snap.provider.id(), "codex" | "claude_code") {
+                let base = collect::transcript_base_key(path);
+                if let Some(stem) = base.file_stem().and_then(|s| s.to_str()) {
+                    upstream = engine.sessions.remove(&key(stem.to_owned()));
+                }
+            }
+            if ids.len() == 1 && upstream.is_none() {
+                upstream = engine.sessions.remove(&key(ids.first().unwrap().clone()));
+            }
+            if (supplemental(path) || snap.provider == Provider::Antigravity)
+                && ids.iter().all(|id| claimed.contains(&key(id.clone())))
+            {
+                continue;
+            }
+            claimed.extend(ids.iter().cloned().map(key));
+            if let Some(session) = upstream.filter(|_| !snap.compatibility && ids.len() == 1) {
+                for (k, mut c) in session {
+                    c.session_ids.clone_from(&ids);
+                    totals.entry(k).or_default().add(&c)?;
+                }
+            } else {
+                for row in &snap.rows {
+                    totals
+                        .entry(row.key.clone())
+                        .or_default()
+                        .add(&row.counts)?;
+                }
+            }
+        }
+        for session in engine.sessions.into_values() {
+            for (key, counts) in session {
+                totals.entry(key).or_default().add(&counts)?;
+            }
+        }
+        let previous = self.totals()?;
+        for row in &previous {
+            let p = &row.key.provider;
+            if !totals.contains_key(&row.key)
+                && self.sources.get(p).is_some_and(|old| {
+                    !old.is_empty()
+                        && engine
+                            .sources
+                            .get(p)
+                            .is_some_and(|current| old.is_subset(current))
+                })
+            {
+                failed.insert(p.clone());
+            }
+        }
+        // Upstream parsing can silently skip unreadable databases. Retain the
+        // previous complete provider, including sessions shared across sources.
+        for p in &failed {
+            if previous.iter().any(|r| r.key.provider == *p) {
+                totals.retain(|k, _| k.provider != *p);
+                next.retain(|_, s| s.provider != *p);
+                for (path, s) in &self.files {
+                    if s.provider == *p {
+                        next.insert(path.clone(), s.clone());
+                    }
+                }
+                if let Some(paths) = self.sources.get(p) {
+                    engine.sources.insert(p.clone(), paths.clone());
+                }
+            }
+        }
+        if skipped.is_empty() {
+            skipped.extend(failed.iter().map(Provider::display_name));
+        }
+        ensure!(!strict || skipped.is_empty(), "扫描未完成");
+        for row in previous {
+            if failed.contains(&row.key.provider) {
+                totals.insert(row.key, row.counts);
+            }
+        }
+        let rows = buckets(totals);
+        let mut discovered: BTreeMap<_, _> = engine
+            .sources
+            .iter()
+            .map(|(p, paths)| (p.clone(), paths.len()))
+            .collect();
+        for row in &rows {
+            discovered.entry(row.key.provider.clone()).or_default();
+        }
+        let platforms = discovered
+            .iter()
+            .map(|(p, &files)| PlatformHit {
+                provider: p.clone(),
+                display_name: p.display_name(),
+                files,
+                buckets: rows.iter().filter(|row| row.key.provider == *p).count(),
+                roots: engine
+                    .roots
+                    .iter()
+                    .filter(|root| root.provider == *p)
+                    .map(|root| root.path.clone())
+                    .collect(),
+            })
+            .collect();
+        self.incomplete = !skipped.is_empty();
+        self.extra_dirs = extra.to_vec();
+        self.files = next;
+        self.sources = engine.sources;
+        self.merged = Some(rows.clone());
         Ok(ScanReport {
             rows,
+            platforms,
             discovered,
-            roots: discovery.roots,
+            roots: engine.roots,
             skipped,
         })
     }
@@ -244,7 +374,7 @@ impl State {
     ) -> Result<usize> {
         ensure!(valid_name(env), "无效环境名");
         let dest = format!("{}\n{}", endpoint(server)?, env);
-        let rows = self.totals()?;
+        let mut rows = self.totals()?;
         let journal = self.destinations.entry(dest.clone()).or_default();
         let mut old: BTreeMap<_, _> = journal.sent.iter().map(|b| (&b.key, &b.counts)).collect();
         let mut pending = journal.pending.clone();
@@ -255,12 +385,24 @@ impl State {
                 changes.insert(b.key.clone(), b.counts.clone());
             }
         }
-        for k in old.into_keys().chain(pending.iter()) {
-            changes.insert(k.clone(), Counts::default());
+        if self.incomplete {
+            // Defer all tombstones until a complete scan. Keep both acknowledged
+            // values and keys whose previous HTTP acknowledgement was lost.
+            rows.extend(old.into_iter().map(|(key, counts)| Bucket {
+                key: key.clone(),
+                counts: counts.clone(),
+            }));
+        } else {
+            for k in old.into_keys().chain(pending.iter()) {
+                changes.insert(k.clone(), Counts::default());
+            }
+            pending.clear();
         }
         let changed = buckets(changes);
         let bodies = batches(env, &changed)?;
-        journal.pending = changed.iter().map(|b| b.key.clone()).collect();
+        journal
+            .pending
+            .extend(changed.iter().map(|b| b.key.clone()));
         save_json(path, self)?;
         for (bytes, n) in bodies {
             post(bytes, n)?;
@@ -268,7 +410,7 @@ impl State {
         if !changed.is_empty() {
             let journal = self.destinations.get_mut(&dest).unwrap();
             journal.sent = rows;
-            journal.pending.clear();
+            journal.pending = pending;
             save_json(path, self)?;
         }
         Ok(changed.len())

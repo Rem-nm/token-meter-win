@@ -6,7 +6,9 @@ export type Config = {
   monthly: number;
   rate: number;
   auto_rate: boolean;
-  extra_codex_dir: string;
+  extra_dirs: string[];
+  daily_tokens: number;
+  monthly_tokens: number;
   currency: string;
   theme: string;
   show_on_start: boolean;
@@ -23,7 +25,9 @@ export const defaults: Config = {
   monthly: 0,
   rate: 7.25,
   auto_rate: true,
-  extra_codex_dir: "",
+  extra_dirs: [],
+  daily_tokens: 0,
+  monthly_tokens: 0,
   currency: "USD",
   theme: "system",
   show_on_start: false,
@@ -49,6 +53,13 @@ export type Info = {
     rate_updated: string;
     scan_summary: string;
     scan_roots: RootHit[];
+    platforms: {
+      provider: string;
+      display_name: string;
+      files: number;
+      buckets: number;
+      roots: string[];
+    }[];
     error: string;
     logs: string[];
   };
@@ -80,6 +91,8 @@ export type Summary = {
   series: {
     bucket: string;
     label: string;
+    by_provider_tokens?: Record<string, number>;
+    by_provider_cost_usd?: Record<string, number>;
     total_tokens: number;
     total_cost_usd: number;
   }[];
@@ -103,13 +116,101 @@ export type Summary = {
   };
 };
 
-export const colors: Record<string, string> = {
+const colors: Record<string, string> = {
   codex: "var(--ink)",
-  antigravity: "#8570ed",
-  claude_code: "#e87242",
-  dsh: "#3982e8",
+  antigravity: "var(--violet)",
+  claude_code: "var(--coral)",
+  claude: "var(--coral)",
+  dsh: "var(--azure)",
+  cursor: "light-dark(#087F72, #36DAC5)",
+  opencode: "light-dark(#A13A87, #F299D8)",
+  gemini: "light-dark(#007CB5, #56C4FF)",
+  copilot: "light-dark(#6246C6, #B29BFF)",
+  cline: "light-dark(#AD6409, #FFC152)",
+  roocode: "light-dark(#A33241, #FF8898)",
+  kilocode: "light-dark(#638114, #BCDF53)",
+  kilo: "light-dark(#837006, #F1D653)",
+  trae: "light-dark(#13803F, #57E58E)",
+  kiro: "light-dark(#8739C5, #CD95FF)",
+  zed: "light-dark(#4561A6, #91ABFA)",
+  warp: "light-dark(#087D92, #5DD9EB)",
+  qwen: "light-dark(#5049DD, #9898FF)",
+  kimi: "light-dark(#1664A1, #7EBCF8)",
+  cherrystudio: "light-dark(#CE205C, #FF7FAF)",
+  openclaw: "light-dark(#CA3D2F, #FF8677)",
+  hermes: "light-dark(#995033, #FFA781)",
+  droid: "light-dark(#4A7A2C, #9DE679)",
+  amp: "light-dark(#B44D04, #FFA549)",
+  pi: "light-dark(#008456, #3ED8A1)",
+  goose: "light-dark(#786044, #E2C095)",
+  crush: "light-dark(#B62CAA, #FC89F1)",
+  augment: "light-dark(#296C70, #7ED5CE)",
+  junie: "light-dark(#397735, #8DCF77)",
+  codebuddy: "light-dark(#316FAF, #6CB1F6)",
+  workbuddy: "light-dark(#79539D, #C8A6F0)",
+  lmstudio: "light-dark(#7253B7, #BCA0ED)",
+  qoder: "light-dark(#237957, #72D2A6)",
+  vibe: "light-dark(#BB571B, #FFB267)",
+  grok: "light-dark(#525D73, #A8B5CB)",
+  mcode: "light-dark(#B12770, #FA8BC8)",
+  micode: "light-dark(#CE511A, #FF9964)",
 };
-export const color = (id: string) => colors[id] || "#229970";
+const palette = [
+  "light-dark(#02666B, #5DE4E7)",
+  "light-dark(#B52956, #FF779D)",
+  "light-dark(#4757BE, #9DABFF)",
+  "light-dark(#955604, #FBBF55)",
+  "light-dark(#277443, #6FE5A0)",
+  "light-dark(#8634AB, #DD96FF)",
+  "light-dark(#006997, #74D1FF)",
+  "light-dark(#AF3820, #FF957F)",
+  "light-dark(#657016, #D2DE69)",
+  "light-dark(#9C306F, #F295D2)",
+  "light-dark(#465D77, #A6C6E8)",
+  "light-dark(#754F39, #E1B491)",
+];
+export function color(id: string) {
+  if (Object.hasOwn(colors, id)) return colors[id];
+  let hash = 2166136261;
+  for (const byte of new TextEncoder().encode(id))
+    hash = Math.imul(hash ^ byte, 16777619) >>> 0;
+  return palette[hash % palette.length];
+}
+export function allChartIds(s: Summary) {
+  if (s.provider !== "all") return [s.provider];
+  const seen = new Set<string>();
+  const ids = [...s.headline.providers]
+    .sort((a, b) => b.tokens - a.tokens)
+    .map((p) => p.id)
+    .filter((id) => (seen.has(id) ? false : (seen.add(id), true)));
+  for (const pt of s.series) {
+    for (const id of Object.keys(pt.by_provider_tokens ?? {})) {
+      if (!seen.has(id)) {
+        seen.add(id);
+        ids.push(id);
+      }
+    }
+    for (const id of Object.keys(pt.by_provider_cost_usd ?? {})) {
+      if (!seen.has(id)) {
+        seen.add(id);
+        ids.push(id);
+      }
+    }
+  }
+  return ids;
+}
+export function chartIds(s: Summary) {
+  return allChartIds(s).slice(0, 6);
+}
+
+export function projectionFactor(iso: string) {
+  const d = new Date(Date.parse(iso) + 8 * 3600000);
+  return (
+    new Date(
+      Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 0),
+    ).getUTCDate() / d.getUTCDate()
+  );
+}
 
 export const ranges = {
   "24h": "24时",
@@ -123,7 +224,7 @@ export const names: Record<string, string> = {
   codex: "Codex",
   claude_code: "Claude Code",
   antigravity: "Antigravity",
-  dsh: "DSH",
+  dsh: "DSH (DeepSeek)",
 };
 
 export const short = (n: number) =>

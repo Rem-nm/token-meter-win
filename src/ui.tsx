@@ -37,12 +37,7 @@ export function ResizeHandles() {
   return (
     <>
       {dirs.map(({ dir, cls }) => (
-        <div
-          key={dir}
-          className={cls}
-          onPointerDown={start(dir)}
-          aria-hidden
-        />
+        <div key={dir} className={cls} onPointerDown={start(dir)} aria-hidden />
       ))}
       <div
         className="rz-grip"
@@ -214,10 +209,21 @@ export function Bar({
 
 export function Logo() {
   return (
-    <span className="logo" aria-hidden>
-      <i />
-      <i />
-      <i />
-    </span>
+    <svg className="logo" viewBox="0 0 128 128" aria-hidden="true">
+      <defs>
+        <linearGradient id="slate" x2="0.6" y2="1">
+          <stop stopColor="#1C1B29" />
+          <stop offset="1" stopColor="#111018" />
+        </linearGradient>
+      </defs>
+      <rect width="128" height="128" rx="31" fill="url(#slate)" />
+      <g strokeWidth="9" strokeLinecap="round" fill="none">
+        <path d="M30 87 A38 38 0 0 1 84 36" stroke="white" />
+        <path d="M95 47 A38 38 0 0 1 98 87" stroke="#8B7CFF" />
+      </g>
+      <rect x="43" y="72" width="11" height="26" rx="5.5" fill="white" />
+      <rect x="59" y="60" width="11" height="38" rx="5.5" fill="white" />
+      <rect x="75" y="48" width="11" height="50" rx="5.5" fill="#8B7CFF" />
+    </svg>
   );
 }

@@ -16,7 +16,7 @@ use std::{
 };
 use tauri::{AppHandle, Emitter, Manager, WindowEvent};
 use tokenmeter_core::{
-    live_rate, save_json, summary, watch_roots, Bucket, EnvDirs, Provider, RootHit, State,
+    live_rate, save_json, summary, watch_roots, Bucket, EnvDirs, PlatformHit, RootHit, State,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -50,6 +50,7 @@ struct Status {
     rate_updated: String,
     scan_summary: String,
     scan_roots: Vec<RootHit>,
+    platforms: Vec<PlatformHit>,
     #[serde(skip)]
     scan_error: String,
     #[serde(skip)]
@@ -128,22 +129,28 @@ fn scan_dirs(app: &AppHandle, cfg: &Config) -> Result<(PathBuf, PathBuf, EnvDirs
     let roaming = std::env::var_os("APPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join("AppData/Roaming"));
-    let extra: Vec<PathBuf> = if cfg.extra_codex_dir.trim().is_empty() {
-        vec![]
-    } else {
-        vec![PathBuf::from(cfg.extra_codex_dir.trim())]
-    };
+    let extra = cfg.extra_dirs.iter().map(PathBuf::from).collect();
     Ok((home, roaming, EnvDirs::from_env(), extra))
 }
 
-fn reconcile_watch_roots(app: &AppHandle, home: &PathBuf, roaming: &PathBuf, env: &EnvDirs, extra: &[PathBuf]) {
-    let current = watch_roots(home, roaming, env, extra);
+fn desired_roots(
+    app: &AppHandle,
+    home: &std::path::Path,
+    roaming: &std::path::Path,
+    env: &EnvDirs,
+    extra: &[PathBuf],
+) -> Vec<PathBuf> {
     let rt = app.state::<Runtime>();
-    let mut prev = rt.watched_roots.lock().unwrap();
-    if *prev != current {
-        *prev = current;
-        let _ = rt.rewatch.send(());
-    }
+    let mut roots = watch_roots(home, roaming, env, extra);
+    let hits = rt.status.lock().unwrap().scan_roots.clone();
+    roots.extend(
+        hits.into_iter()
+            .map(|r| PathBuf::from(r.path))
+            .filter(|p| p.is_dir()),
+    );
+    roots.sort();
+    roots.dedup();
+    roots
 }
 
 fn collect(app: &AppHandle, mode: ScanMode) {
@@ -164,31 +171,16 @@ fn collect(app: &AppHandle, mode: ScanMode) {
         let report = state
             .scan_resilient(&home, &roaming, &env_dirs, &extra, full)
             .context("日志读取失败，将在下次扫描重试")?;
-        reconcile_watch_roots(app, &home, &roaming, &env_dirs, &extra);
         let mut scan_summary = format!(
-            "Antigravity {} · Codex {} · Claude Code {} · DSH {}",
-            report
-                .discovered
-                .get(&Provider::Antigravity)
-                .copied()
-                .unwrap_or(0),
-            report.discovered.get(&Provider::Codex).copied().unwrap_or(0),
-            report
-                .discovered
-                .get(&Provider::ClaudeCode)
-                .copied()
-                .unwrap_or(0),
-            report.discovered.get(&Provider::Dsh).copied().unwrap_or(0),
+            "{} 个平台 · {} 个文件",
+            report.platforms.len(),
+            report.discovered.values().sum::<usize>()
         );
         if !report.skipped.is_empty() {
-            scan_summary.push_str(&format!(
-                " · 跳过 {} 个写入中/异常项",
-                report.skipped.len()
-            ));
+            scan_summary.push_str(&format!(" · 跳过 {} 个写入中/异常项", report.skipped.len()));
         }
         let rows = report.rows;
-        let metrics =
-            summary(&rows, "24h", &cfg.env, "all", Utc::now())?["budget_metrics"].clone();
+        let metrics = summary(&rows, "24h", &cfg.env, "all", Utc::now())?["budget_metrics"].clone();
         let count = rows.len();
         *rt.rows.write().unwrap() = Arc::new(rows);
         {
@@ -196,11 +188,17 @@ fn collect(app: &AppHandle, mode: ScanMode) {
             s.last_scan = clock();
             s.scan_summary = scan_summary.clone();
             s.scan_roots = report.roots;
-            s.scan_error.clear();
-            if cfg.server.is_empty() {
-                s.sync_error.clear();
-            }
+            s.platforms = report.platforms;
+            s.scan_error = if report.skipped.is_empty() {
+                String::new()
+            } else {
+                format!("扫描不完整，保留上次数据 · {}", report.skipped[0])
+            };
             s.recompute_error();
+        }
+        let roots = desired_roots(app, &home, &roaming, &env_dirs, &extra);
+        if *rt.watched_roots.lock().unwrap() != roots {
+            let _ = rt.rewatch.send(());
         }
         tooltip(app, &metrics);
         notify(app, true);
@@ -248,10 +246,7 @@ fn collect(app: &AppHandle, mode: ScanMode) {
                 s.recompute_error();
             }
             tooltip(app, &metrics);
-            log(
-                app,
-                format!("同步完成 · 更新 {n} 个分组（{scan_summary}）"),
-            );
+            log(app, format!("同步完成 · 更新 {n} 个分组（{scan_summary}）"));
         }
         Err(e) => {
             let msg = e.to_string();
@@ -288,7 +283,7 @@ fn watch_loop(app: AppHandle, rewatch: mpsc::Receiver<()>) {
             let _ = rewatch.recv_timeout(Duration::from_secs(300));
             continue;
         };
-        let roots = watch_roots(&home, &roaming, &env_dirs, &extra);
+        let roots = desired_roots(&app, &home, &roaming, &env_dirs, &extra);
         let mut registered = vec![];
         for dir in &roots {
             if watcher.watch(dir, RecursiveMode::Recursive).is_ok() {
@@ -422,9 +417,9 @@ async fn configure(app: AppHandle, config: Config, token: String) -> Result<(), 
         let rescan = previous.minutes != config.minutes
             || previous.server != config.server
             || previous.env != config.env
-            || previous.extra_codex_dir != config.extra_codex_dir
+            || previous.extra_dirs != config.extra_dirs
             || !token.is_empty();
-        let rewatch_needed = previous.extra_codex_dir != config.extra_codex_dir;
+        let rewatch_needed = previous.extra_dirs != config.extra_dirs;
         let turned_auto_rate = !previous.auto_rate && config.auto_rate;
         let cleared_server = config.server.is_empty();
         config::save(&app, config, &token)?;
@@ -512,11 +507,12 @@ fn main() {
             let dir = app.path().app_local_data_dir()?;
             fs::create_dir_all(&dir)?;
             let config_path = dir.join("config.json");
-            let cfg: Config = if config_path.try_exists()? {
+            let mut cfg: Config = if config_path.try_exists()? {
                 serde_json::from_slice(&fs::read(config_path)?)?
             } else {
                 Config::default()
             };
+            cfg.migrate();
             let (tx, rx) = mpsc::channel();
             let (moved, geometry_events) = mpsc::channel();
             let (rewatch_tx, rewatch_rx) = mpsc::channel();
@@ -546,6 +542,14 @@ fn main() {
                     {}
                     desktop::remember(&geometry_app);
                 }
+            });
+            let prices_app = handle.clone();
+            std::thread::spawn(move || loop {
+                let rt = prices_app.state::<Runtime>();
+                if tokenmeter_core::refresh_prices(&rt.dir).is_ok() {
+                    notify(&prices_app, true);
+                }
+                std::thread::sleep(Duration::from_secs(6 * 3600));
             });
             let rate_app = handle.clone();
             std::thread::spawn(move || loop {

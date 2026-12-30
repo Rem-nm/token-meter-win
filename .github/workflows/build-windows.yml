@@ -36,7 +36,7 @@ jobs:
           $bundle = @(Get-ChildItem target/release/bundle/nsis -Filter '*.exe')
           if ($bundle.Count -ne 1) { throw 'Expected one NSIS installer' }
           Copy-Item $bundle[0].FullName TokenMeter-Setup.exe
-          Compress-Archive -Path target/release/token-meter.exe,README.md -DestinationPath TokenMeter-portable.zip
+          Compress-Archive -Path target/release/token-meter.exe,README.md,src-tauri/tokscale-LICENSE.txt -DestinationPath TokenMeter-portable.zip
       - uses: actions/upload-artifact@v4
         with:
           name: TokenMeter-Windows

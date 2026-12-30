@@ -4,6 +4,8 @@ import {
   BadgeDollarSign,
   Cloud,
   FolderSearch,
+  Plus,
+  X,
   Power,
   RefreshCw,
   RotateCcw,
@@ -11,7 +13,7 @@ import {
   SlidersHorizontal,
 } from "lucide-react";
 import { Bar, Button, Card, Theme, Toggle } from "./ui";
-import { Config, Format, Info, names, percent, Summary } from "./data";
+import { Config, Format, Info, color, names, percent, Summary } from "./data";
 
 export function Settings({
   info,
@@ -42,7 +44,6 @@ export function Settings({
   const cfg = { ...info.config, ...draft };
   const set = (v: Partial<Config>) => setDraft((old) => ({ ...old, ...v }));
   const b = s.budget_metrics;
-  const factor = cfg.currency === "USD" ? 1 : fmt.factor;
 
   function enqueueSave(fn: () => Promise<void>) {
     const p = quickQueue.current.then(fn, fn);
@@ -67,7 +68,11 @@ export function Settings({
             ...merged,
             server: merged.server.trim(),
             env: merged.env.trim(),
-            extra_codex_dir: merged.extra_codex_dir.trim(),
+            extra_dirs: [
+              ...new Set(
+                merged.extra_dirs.map((v) => v.trim()).filter(Boolean),
+              ),
+            ],
           };
           await save(nextCfg, snapToken);
           committedRef.current = nextCfg;
@@ -184,7 +189,10 @@ export function Settings({
           label="自动获取实时汇率"
           hint="启动及每 6 小时自动更新 USD→CNY"
           checked={cfg.auto_rate}
-          set={(auto_rate) => set({ auto_rate })}
+          set={(auto_rate) => {
+            set({ auto_rate });
+            quickSave({ auto_rate });
+          }}
         />
         <div className="flex items-end gap-2 mt-1">
           <label className="field flex-1">
@@ -227,132 +235,87 @@ export function Settings({
         </div>
       </Card>
 
-      <div className="split-grid">
-        <Card
-          title={
-            <>
-              <Cloud size={15} />
-              服务器与同步
-            </>
-          }
-        >
-          <div className="space-y-2.5">
+      <Card
+        title={
+          <>
+            <Cloud size={15} />
+            服务器与同步
+          </>
+        }
+      >
+        <div className="space-y-2.5">
+          <label className="field">
+            服务器地址
+            <input
+              type="url"
+              disabled={!native}
+              placeholder="https://usage.example.com"
+              value={cfg.server}
+              onChange={(e) => set({ server: e.target.value })}
+            />
+          </label>
+          <label className="field">
+            API Token
+            <input
+              type="password"
+              autoComplete="off"
+              disabled={!native}
+              placeholder={
+                info.config.server
+                  ? "留空保留现有凭据"
+                  : "保存在 Windows 凭据管理器"
+              }
+              value={token}
+              onChange={(e) => setToken(e.target.value)}
+            />
+          </label>
+          <div className="grid grid-cols-2 gap-2.5">
             <label className="field">
-              服务器地址
+              本机环境名
               <input
-                type="url"
-                disabled={!native}
-                placeholder="https://usage.example.com"
-                value={cfg.server}
-                onChange={(e) => set({ server: e.target.value })}
+                maxLength={256}
+                value={cfg.env}
+                onChange={(e) => set({ env: e.target.value })}
               />
             </label>
             <label className="field">
-              API Token
+              同步间隔（分）
               <input
-                type="password"
-                autoComplete="off"
-                disabled={!native}
-                placeholder={
-                  info.config.server
-                    ? "留空保留现有凭据"
-                    : "保存在 Windows 凭据管理器"
-                }
-                value={token}
-                onChange={(e) => setToken(e.target.value)}
+                type="number"
+                min={1}
+                max={1440}
+                value={cfg.minutes || ""}
+                onChange={(e) => set({ minutes: +e.target.value })}
               />
             </label>
-            <div className="grid grid-cols-2 gap-2.5">
-              <label className="field">
-                本机环境名
-                <input
-                  maxLength={256}
-                  value={cfg.env}
-                  onChange={(e) => set({ env: e.target.value })}
-                />
-              </label>
-              <label className="field">
-                同步间隔（分）
-                <input
-                  type="number"
-                  min={1}
-                  max={1440}
-                  value={cfg.minutes || ""}
-                  onChange={(e) => set({ minutes: +e.target.value })}
-                />
-              </label>
-            </div>
-            <div className="flex gap-2">
+          </div>
+          <div className="flex gap-2">
+            <Button
+              disabled={!cfg.server || waiting}
+              onClick={() => submit(true)}
+            >
+              测试连接
+            </Button>
+            {cfg.server && (
               <Button
-                disabled={!cfg.server || waiting}
-                onClick={() => submit(true)}
+                className="flat"
+                onClick={() => {
+                  set({ server: "" });
+                  setToken("");
+                }}
               >
-                测试连接
+                清除连接
               </Button>
-              {cfg.server && (
-                <Button
-                  className="flat"
-                  onClick={() => {
-                    set({ server: "" });
-                    setToken("");
-                  }}
-                >
-                  清除连接
-                </Button>
-              )}
-            </div>
+            )}
           </div>
-        </Card>
-
-        <Card
-          title={
-            <>
-              <BadgeDollarSign size={15} />
-              费用预算
-            </>
-          }
-        >
-          <div className="space-y-3">
-            {(["daily", "monthly"] as const).map((key, i) => {
-              const value = i ? b.month_cost_usd : b.today_cost_usd,
-                limit = cfg[key];
-              return (
-                <div key={key} className="space-y-1.5">
-                  <div className="flex items-center justify-between text-xs">
-                    <b>
-                      {i ? "本月" : "今日"} {fmt.money(value)}
-                    </b>
-                    <small>{limit ? percent(value / limit) : "未设上限"}</small>
-                  </div>
-                  <Bar
-                    ratio={limit ? value / limit : 0}
-                    color={limit && value > limit ? "#e24545" : "var(--accent)"}
-                  />
-                  <label className="field">
-                    {i ? "每月" : "每日"}上限 ({cfg.currency})
-                    <input
-                      type="number"
-                      step=".01"
-                      min="0"
-                      placeholder="0 表示不限"
-                      value={limit ? Number((limit * factor).toFixed(2)) : ""}
-                      onChange={(e) =>
-                        set({ [key]: Number(e.target.value) / factor })
-                      }
-                    />
-                  </label>
-                </div>
-              );
-            })}
-          </div>
-        </Card>
-      </div>
+        </div>
+      </Card>
 
       <Card
         title={
           <>
             <FolderSearch size={15} />
-            日志目录与扫描诊断
+            平台与扫描诊断
           </>
         }
         tools={
@@ -362,35 +325,81 @@ export function Settings({
               扫描
             </Button>
             <Button disabled={info.status.busy} onClick={() => scan(true)}>
-              全量
+              全量同步
             </Button>
           </div>
         }
       >
-        <label className="field mb-2.5">
-          自定义 Codex 目录（可选，支持 MSIX / WSL 路径）
-          <input
-            disabled={!native}
-            placeholder="自动扫描 .codex、CODEX_HOME 与 OpenAI.Codex 客户端容器"
-            value={cfg.extra_codex_dir}
-            onChange={(e) => set({ extra_codex_dir: e.target.value })}
-          />
-        </label>
-        <small className="block mb-1.5">
-          {info.status.scan_summary || "等待首次扫描"}
-        </small>
-        {info.status.scan_roots.length > 0 && (
-          <div className="roots mb-2">
+        <small>{info.status.scan_summary || "等待首次扫描"}</small>
+        <div className="platform-list">
+          {info.status.platforms.map((p) => (
+            <div key={p.provider} title={p.roots.join("\n")}>
+              <i className="dot" style={{ background: color(p.provider) }} />
+              {p.display_name}
+              <small className="ml-auto">
+                {p.files} 个文件 · {p.buckets} 个分组
+              </small>
+            </div>
+          ))}
+        </div>
+        <details className="my-3">
+          <summary>扫描目录 ({info.status.scan_roots.length})</summary>
+          <div className="roots">
             {info.status.scan_roots.map((r, i) => (
-              <div key={i} className="root-row" title={r.path}>
-                <span className="truncate">
-                  [{names[r.provider] || r.provider}] {r.path}
+              <div key={i} className="root-row">
+                <span>
+                  [
+                  {info.status.platforms.find((p) => p.provider === r.provider)
+                    ?.display_name ||
+                    names[r.provider] ||
+                    r.provider}
+                  ] {r.path}
                 </span>
-                <b className="shrink-0">{r.files}</b>
+                <b>{r.files}</b>
               </div>
             ))}
           </div>
-        )}
+        </details>
+        <div className="flex items-center justify-between mb-1">
+          <b>自定义扫描目录</b>
+          <Button
+            className="flat"
+            onClick={() => set({ extra_dirs: [...cfg.extra_dirs, ""] })}
+          >
+            <Plus size={13} />
+            添加路径
+          </Button>
+        </div>
+        <small>
+          支持 Codex 日志目录、用户主目录和 WSL UNC 路径，保存后生效。
+        </small>
+        {cfg.extra_dirs.map((dir, i) => (
+          <div className="flex items-center gap-2 mt-2" key={i}>
+            <label className="field flex-1">
+              <input
+                aria-label={"扫描目录 " + (i + 1)}
+                value={dir}
+                placeholder="输入完整路径"
+                onChange={(e) =>
+                  set({
+                    extra_dirs: cfg.extra_dirs.map((d, j) =>
+                      i === j ? e.target.value : d,
+                    ),
+                  })
+                }
+              />
+            </label>
+            <Button
+              title="移除路径"
+              onClick={() =>
+                set({ extra_dirs: cfg.extra_dirs.filter((_, j) => i !== j) })
+              }
+            >
+              <X size={14} />
+            </Button>
+          </div>
+        ))}
+        <h3 className="mt-4 mb-1 font-semibold">最近日志</h3>
         <small className="block mb-1">
           上次扫描 {info.status.last_scan || "—"} · 上次同步{" "}
           {info.status.last_sync || "—"}
@@ -403,6 +412,64 @@ export function Settings({
         </div>
       </Card>
 
+      <Card
+        title={
+          <>
+            <BadgeDollarSign size={15} />
+            <span id="budget-settings">费用预算</span>
+          </>
+        }
+      >
+        <div className="space-y-3">
+          {(["daily", "monthly"] as const).map((key, i) => {
+            const value = i ? b.month_cost_usd : b.today_cost_usd,
+              limit = cfg[key];
+            return (
+              <div key={key} className="space-y-1.5">
+                <div className="flex items-center justify-between text-xs">
+                  <b>
+                    {i ? "本月" : "今日"} {fmt.money(value)}
+                  </b>
+                  <small>{limit ? percent(value / limit) : "未设上限"}</small>
+                </div>
+                <Bar
+                  ratio={limit ? value / limit : 0}
+                  color={limit && value > limit ? "#e24545" : "var(--accent)"}
+                />
+                <label className="field">
+                  {i ? "每月" : "每日"}费用上限 (USD)
+                  <input
+                    type="number"
+                    step=".01"
+                    min="0"
+                    placeholder="0 表示不限"
+                    value={limit || ""}
+                    onChange={(e) => set({ [key]: Number(e.target.value) })}
+                  />
+                </label>
+                <label className="field">
+                  {i ? "每月" : "每日"} Token 上限
+                  <input
+                    type="number"
+                    step="1"
+                    min="0"
+                    placeholder="0 表示不限"
+                    value={(i ? cfg.monthly_tokens : cfg.daily_tokens) || ""}
+                    onChange={(e) =>
+                      set({
+                        [i ? "monthly_tokens" : "daily_tokens"]: Math.max(
+                          0,
+                          Math.floor(+e.target.value),
+                        ),
+                      })
+                    }
+                  />
+                </label>
+              </div>
+            );
+          })}
+        </div>
+      </Card>
       <div className="savebar">
         <span role="status" className="truncate">
           {waiting ? "处理中…" : msg}

@@ -5,13 +5,11 @@ import { listen } from "@tauri-apps/api/event";
 import {
   ChevronDown,
   CloudOff,
-  Layers3,
-  LayoutDashboard,
   Maximize2,
   Minimize2,
   Pin,
   RefreshCw,
-  Settings2,
+  Settings as Gear,
   X,
 } from "lucide-react";
 import {
@@ -21,12 +19,13 @@ import {
   format,
   Info,
   names,
+  ranges,
   percent,
   short,
   Summary,
 } from "./data";
 import { Bar, Logo, ResizeHandles, Seg } from "./ui";
-import { Details, Overview } from "./Usage";
+import { Dashboard, BudgetLimitCard } from "./Usage";
 import { Settings } from "./Settings";
 import "./style.css";
 
@@ -43,16 +42,11 @@ const initial: Info = {
     rate_updated: "",
     scan_summary: "",
     scan_roots: [],
+    platforms: [],
     error: "",
     logs: [],
   },
 };
-
-const tabs = [
-  { label: "总览", icon: LayoutDashboard },
-  { label: "明细", icon: Layers3 },
-  { label: "设置", icon: Settings2 },
-];
 
 const getReport = (
   range: string,
@@ -66,9 +60,9 @@ function App() {
   const cfg = info.config,
     status = info.status;
   const [ready, setReady] = useState(!native);
-  const [page, setPage] = useState(0);
+  const [settings, setSettings] = useState(false);
   const [range, setRange] = useState("7d");
-  const [cost, setCost] = useState(false);
+  const [mode, setMode] = useState("cost");
   const [selection, choose] = useState("");
   const env = selection || cfg.env;
   const [provider, select] = useState("all");
@@ -163,7 +157,7 @@ function App() {
     };
   }, [cfg.server, cfg.env, env, status.last_sync]);
 
-  const filter = page === 2 ? "all" : provider;
+  const filter = winHeight < 220 ? "all" : provider;
   useEffect(() => {
     if (!ready) return;
     if (!native) {
@@ -179,7 +173,8 @@ function App() {
         let d: Summary,
           reason = "";
         try {
-          if (env !== cfg.env && !cfg.server) throw Error("请先在设置中配置服务器");
+          if (env !== cfg.env && !cfg.server)
+            throw Error("请先在设置中配置服务器");
           d = await getReport(range, env, filter, isForce);
           if (env !== cfg.env) setEnvs(d.filters.envs);
         } catch (e) {
@@ -208,7 +203,7 @@ function App() {
     : s.env === cfg.env
       ? cfg.rate
       : s.usd_cny_rate;
-  const fmt = format(cfg, activeRate, cost);
+  const fmt = format(cfg, activeRate, mode === "cost");
 
   const toggleCurrency = () =>
     save({ ...cfg, currency: cfg.currency === "USD" ? "CNY" : "USD" }).catch(
@@ -224,7 +219,30 @@ function App() {
   const monthRatio = cfg.monthly ? b.month_cost_usd / cfg.monthly : 0;
   const notice =
     error || (fallback ? "已回退至本机 · " + fallback : status.error);
-  const miniTag = fallback ? "仅本机" : status.error ? "异常" : "";
+  const miniTag =
+    error || status.error ? "异常" : fallback || !cfg.server ? "仅本机" : "";
+  const platformIds = [
+    ...new Set([
+      "all",
+      ...s.filters.providers,
+      ...s.headline.providers.map((p) => p.id),
+      provider,
+    ]),
+  ];
+  const platformName = (id: string) =>
+    id === "all"
+      ? "所有平台"
+      : s.headline.providers.find((p) => p.id === id)?.name ||
+        status.platforms.find((p) => p.provider === id)?.display_name ||
+        names[id] ||
+        id;
+  function showSettings(open: boolean, budget = false) {
+    setSettings(open);
+    requestAnimationFrame(() => {
+      if (budget) document.getElementById("budget-settings")?.scrollIntoView();
+      else bodyRef.current?.scrollTo(0, 0);
+    });
+  }
 
   if (isMini) {
     return (
@@ -246,7 +264,7 @@ function App() {
               className="mini-tag"
               title={notice}
               onClick={() => {
-                setPage(2);
+                showSettings(true);
                 action("expand");
               }}
             >
@@ -287,7 +305,11 @@ function App() {
         </header>
         <div className="mini-body">
           <div className="flex items-baseline justify-between gap-2">
-            <strong title={b.today_tokens.toLocaleString("en-US")}>
+            <span className="muted text-xs">今日</span>
+            <strong
+              className="mr-auto"
+              title={b.today_tokens.toLocaleString("en-US")}
+            >
               {short(b.today_tokens)}
             </strong>
             <button
@@ -325,11 +347,11 @@ function App() {
       <ResizeHandles />
       <header className="w-head" data-tauri-drag-region>
         <Logo />
-        <label className="device-pick">
+        <label className="device-pick" title={optionLabel(env)}>
           <span className="truncate">{optionLabel(env)}</span>
           <ChevronDown size={13} className="shrink-0 muted" />
           <select
-            aria-label="设备"
+            aria-label="环境"
             value={env}
             onChange={(e) => {
               choose(e.target.value);
@@ -343,7 +365,22 @@ function App() {
             ))}
           </select>
         </label>
-        <div className="ml-auto flex items-center gap-0.5">
+        <label className="device-pick" title={platformName(provider)}>
+          <span className="truncate">{platformName(provider)}</span>
+          <ChevronDown size={12} className="shrink-0 muted" />
+          <select
+            aria-label="平台"
+            value={provider}
+            onChange={(e) => select(e.target.value)}
+          >
+            {platformIds.map((id) => (
+              <option key={id} value={id}>
+                {platformName(id)}
+              </option>
+            ))}
+          </select>
+        </label>
+        <div className="head-actions ml-auto flex items-center gap-0.5">
           <button
             className="icon-btn currency-btn"
             title="切换 USD / CNY"
@@ -374,6 +411,14 @@ function App() {
             <RefreshCw size={13} className={busy ? "animate-spin" : ""} />
           </button>
           <button
+            className={"icon-btn " + (settings ? "active" : "")}
+            aria-pressed={settings}
+            title="设置"
+            onClick={() => showSettings(!settings)}
+          >
+            <Gear size={15} />
+          </button>
+          <button
             className="icon-btn"
             title="隐藏至托盘"
             onClick={() => action("hide")}
@@ -383,22 +428,20 @@ function App() {
         </div>
       </header>
 
-      <nav className="w-tabs" aria-label="视图">
-        {tabs.map(({ icon: Icon, label }, i) => (
-          <button
-            key={label}
-            aria-current={page === i ? "page" : undefined}
-            onClick={() => {
-              setPage(i);
+      {!settings && (
+        <nav className="controls">
+          <Seg label="时段" opts={ranges} value={range} onChange={setRange} />
+          <Seg
+            label="显示模式"
+            opts={{ cost: "费用", tokens: "Token", budget: "预算" }}
+            value={mode}
+            onChange={(v) => {
+              setMode(v);
               bodyRef.current?.scrollTo(0, 0);
             }}
-          >
-            <Icon size={14} />
-            {label}
-            {i === 2 && status.error && <i className="tab-dot" />}
-          </button>
-        ))}
-      </nav>
+          />
+        </nav>
+      )}
 
       <div ref={bodyRef} className="w-body">
         {notice && (
@@ -412,43 +455,20 @@ function App() {
                 <X size={13} />
               </button>
             ) : (
-              <button onClick={() => setPage(2)}>设置</button>
+              <button onClick={() => showSettings(true)}>设置</button>
             )}
           </div>
         )}
 
-        {page !== 2 && provider !== "all" && (
-          <div className="flex items-center mb-2.5">
-            <button
-              className="btn flat"
-              onClick={() => select("all")}
-              title="点击清除提供方筛选"
-            >
-              已筛选：{names[provider] || provider}
-              <X size={12} />
-            </button>
-          </div>
-        )}
-
-        {page === 0 ? (
-          <Overview
-            {...{
-              s,
-              fmt,
-              cfg,
-              range,
-              setRange,
-              cost,
-              setCost,
-              select,
-            }}
-            openSettings={() => setPage(2)}
-            scanSummary={status.scan_summary}
-          />
-        ) : page === 1 ? (
-          <Details {...{ s, fmt, range, setRange, cost, setCost }} />
-        ) : (
+        {settings ? (
           <Settings {...{ info, s, fmt, save, action, scan, native }} />
+        ) : mode === "budget" ? (
+          <BudgetLimitCard
+            {...{ s, fmt, cfg }}
+            edit={() => showSettings(true, true)}
+          />
+        ) : (
+          <Dashboard {...{ s, fmt, select }} />
         )}
       </div>
 

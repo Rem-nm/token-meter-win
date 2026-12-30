@@ -31,9 +31,9 @@ export function Calendar({
   const show = hover || picked || days.find((d) => d.day === grid.stop);
   const shade = (n: number) =>
     n === 0
-      ? "var(--track)"
+      ? "var(--heat0)"
       : provider === "all"
-        ? ["", "#9be9a8", "#40c463", "#30a14e", "#216e39"][n]
+        ? "var(--heat" + n + ")"
         : "color-mix(in srgb, " +
           color(provider) +
           " " +
