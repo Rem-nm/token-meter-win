@@ -38,7 +38,16 @@ const native = isTauri(),
 const initial: Info = {
   config: defaults,
   autostart: false,
-  status: { busy: false, last_scan: "", last_sync: "", error: "", logs: [] },
+  status: {
+    busy: false,
+    last_scan: "",
+    last_sync: "",
+    rate_source: "",
+    rate_updated: "",
+    scan_summary: "",
+    error: "",
+    logs: [],
+  },
 };
 const pages = [
   { label: "总览", title: "用量总览", icon: LayoutDashboard },
@@ -188,11 +197,14 @@ function App() {
     setSummary(undefined);
   };
   if (!s) return <div className="loading">{error || "正在读取用量…"}</div>;
-  const fmt = format(
-    cfg,
-    s.env === cfg.env && !demo ? cfg.rate : s.usd_cny_rate,
-    cost,
-  );
+  const activeRate = demo
+    ? s.usd_cny_rate
+    : cfg.auto_rate
+      ? cfg.rate
+      : s.env === cfg.env
+        ? cfg.rate
+        : s.usd_cny_rate;
+  const fmt = format(cfg, activeRate, cost);
   if (widget)
     return (
       <Widget
@@ -378,8 +390,10 @@ function App() {
                     : "服务器统计"}{" "}
                 · UTC+8
                 <span className="ml-auto">
-                  1 USD ≈{" "}
-                  {s.env === cfg.env && !demo ? cfg.rate : s.usd_cny_rate} CNY
+                  1 USD ≈ {activeRate} CNY
+                  {!demo && cfg.auto_rate && status.rate_updated
+                    ? " · 实时"
+                    : ""}
                 </span>
               </footer>
             </>

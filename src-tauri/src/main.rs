@@ -14,7 +14,7 @@ use std::{
     time::Duration,
 };
 use tauri::{AppHandle, Emitter, Manager, WindowEvent};
-use tokenmeter_core::{save_json, summary, Bucket, State};
+use tokenmeter_core::{live_rate, save_json, summary, Bucket, Provider, State};
 
 struct Runtime {
     dir: PathBuf,
@@ -35,6 +35,9 @@ struct Status {
     logs: Vec<String>,
     last_scan: String,
     last_sync: String,
+    rate_source: String,
+    rate_updated: String,
+    scan_summary: String,
     error: String,
 }
 fn notify(app: &AppHandle, reload: bool) {
@@ -71,6 +74,26 @@ fn tooltip(app: &AppHandle, metrics: &Value) {
     }
 }
 
+fn fetch_and_apply_rate(app: &AppHandle) -> Result<(f64, String)> {
+    let (rate, source) = live_rate()?;
+    let rt = app.state::<Runtime>();
+    let mut cfg = rt.config.lock().unwrap();
+    cfg.rate = rate;
+    save_json(&rt.dir.join("config.json"), &*cfg)?;
+    drop(cfg);
+    {
+        let mut s = rt.status.lock().unwrap();
+        s.rate_source = source.clone();
+        s.rate_updated = clock();
+    }
+    log(
+        app,
+        format!("实时汇率更新 · 1 USD = {rate:.4} CNY ({source})"),
+    );
+    notify(app, true);
+    Ok((rate, source))
+}
+
 fn collect(app: &AppHandle, full: bool) -> Result<()> {
     let rt = app.state::<Runtime>();
     let cfg = rt.cfg();
@@ -78,6 +101,11 @@ fn collect(app: &AppHandle, full: bool) -> Result<()> {
     let roaming = std::env::var_os("APPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join("AppData/Roaming"));
+    let extra: Vec<PathBuf> = if cfg.extra_codex_dir.trim().is_empty() {
+        vec![]
+    } else {
+        vec![PathBuf::from(cfg.extra_codex_dir.trim())]
+    };
     let path = rt.dir.join("state.json");
     let mut state = State::load(&path).context("无法读取扫描状态")?;
     if rt.rows.read().unwrap().is_empty() {
@@ -87,18 +115,44 @@ fn collect(app: &AppHandle, full: bool) -> Result<()> {
             notify(app, true);
         }
     }
-    let rows = state
-        .scan(&home, &roaming, full)
+    let report = state
+        .scan_resilient(&home, &roaming, &extra, full)
         .context("日志读取失败，将在下次扫描重试")?;
+    let mut scan_summary = format!(
+        "Antigravity {} · Codex {} · Claude Code {} · DSH {}",
+        report
+            .discovered
+            .get(&Provider::Antigravity)
+            .copied()
+            .unwrap_or(0),
+        report.discovered.get(&Provider::Codex).copied().unwrap_or(0),
+        report
+            .discovered
+            .get(&Provider::ClaudeCode)
+            .copied()
+            .unwrap_or(0),
+        report.discovered.get(&Provider::Dsh).copied().unwrap_or(0),
+    );
+    if !report.skipped.is_empty() {
+        scan_summary.push_str(&format!(" · 跳过 {} 个写入中/异常文件", report.skipped.len()));
+    }
+    let rows = report.rows;
     let metrics = summary(&rows, "24h", &cfg.env, "all", Utc::now())?["budget_metrics"].clone();
     let count = rows.len();
     *rt.rows.write().unwrap() = Arc::new(rows);
-    rt.status.lock().unwrap().last_scan = clock();
+    {
+        let mut s = rt.status.lock().unwrap();
+        s.last_scan = clock();
+        s.scan_summary = scan_summary.clone();
+    }
     tooltip(app, &metrics);
     notify(app, true);
     save_json(&path, &state).context("无法保存扫描状态")?;
     if cfg.server.is_empty() {
-        log(app, format!("本机扫描完成 · {count} 个小时分组"));
+        log(
+            app,
+            format!("本机扫描完成 · {count} 个小时分组（{scan_summary}）"),
+        );
     } else {
         let remote = config::remote(&cfg.server, "")?;
         let n = state.upload(&path, &cfg.server, &cfg.env, full, |body, n| {
@@ -106,7 +160,10 @@ fn collect(app: &AppHandle, full: bool) -> Result<()> {
         })?;
         rt.status.lock().unwrap().last_sync = clock();
         tooltip(app, &metrics);
-        log(app, format!("同步完成 · 更新 {n} 个分组"));
+        log(
+            app,
+            format!("同步完成 · 更新 {n} 个分组（{scan_summary}）"),
+        );
     }
     Ok(())
 }
@@ -177,12 +234,28 @@ async fn configure(app: AppHandle, config: Config, token: String) -> Result<(), 
         let rescan = previous.minutes != config.minutes
             || previous.server != config.server
             || previous.env != config.env
+            || previous.extra_codex_dir != config.extra_codex_dir
             || !token.is_empty();
+        let turned_auto_rate = !previous.auto_rate && config.auto_rate;
         config::save(&app, config, &token)?;
         if rescan {
             enqueue(&app, false);
         }
+        if turned_auto_rate {
+            let handle = app.clone();
+            std::thread::spawn(move || {
+                let _ = fetch_and_apply_rate(&handle);
+            });
+        }
         Ok(())
+    })
+    .await
+}
+#[tauri::command]
+async fn refresh_rate(app: AppHandle) -> Result<Value, String> {
+    blocking(move || {
+        let (rate, source) = fetch_and_apply_rate(&app)?;
+        Ok(json!({ "rate": rate, "source": source }))
     })
     .await
 }
@@ -232,6 +305,7 @@ fn main() {
             scan,
             action,
             configure,
+            refresh_rate,
             test_connection,
             report
         ])
@@ -271,6 +345,13 @@ fn main() {
                     {}
                     desktop::remember(&geometry_app);
                 }
+            });
+            let rate_app = handle.clone();
+            std::thread::spawn(move || loop {
+                if rate_app.state::<Runtime>().cfg().auto_rate {
+                    let _ = fetch_and_apply_rate(&rate_app);
+                }
+                std::thread::sleep(Duration::from_secs(6 * 3600));
             });
             let handle = handle.clone();
             std::thread::spawn(move || worker(handle, rx));

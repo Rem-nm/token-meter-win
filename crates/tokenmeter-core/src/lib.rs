@@ -3,9 +3,9 @@ mod collect;
 mod remote;
 mod state;
 mod summary;
-pub use collect::{discover, parse, Provider};
-pub use remote::{batches, endpoint, Remote, MAX_BATCH, MAX_BODY};
-pub use state::{save_json, State};
+pub use collect::{discover, discover_with_extra, parse, Provider};
+pub use remote::{batches, endpoint, live_rate, live_rate_from, Remote, MAX_BATCH, MAX_BODY};
+pub use state::{save_json, ScanReport, State};
 pub use summary::{default_rate, summary};
 
 use anyhow::{ensure, Result};

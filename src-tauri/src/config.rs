@@ -13,6 +13,8 @@ pub struct Config {
     pub daily: f64,
     pub monthly: f64,
     pub rate: f64,
+    pub auto_rate: bool,
+    pub extra_codex_dir: String,
     pub theme: String,
     pub currency: String,
     pub widget: bool,
@@ -28,6 +30,8 @@ impl Default for Config {
             daily: 0.,
             monthly: 0.,
             rate: default_rate(),
+            auto_rate: true,
+            extra_codex_dir: String::new(),
             theme: "system".into(),
             currency: "USD".into(),
             widget: false,
@@ -59,6 +63,7 @@ pub fn save(app: &AppHandle, mut cfg: Config, token: &str) -> Result<()> {
             && cfg.rate > 0.,
         "请检查同步间隔、透明度、预算和汇率"
     );
+    cfg.extra_codex_dir = cfg.extra_codex_dir.trim().to_owned();
     let runtime = app.state::<Runtime>();
     let mut current = runtime.config.lock().unwrap();
     if !cfg.server.is_empty() {

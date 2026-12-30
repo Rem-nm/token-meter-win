@@ -38,6 +38,13 @@ struct Destination {
     pending: BTreeSet<Key>,
 }
 
+#[derive(Debug, Default)]
+pub struct ScanReport {
+    pub rows: Vec<Bucket>,
+    pub discovered: BTreeMap<Provider, usize>,
+    pub skipped: Vec<String>,
+}
+
 #[derive(Default, Serialize, Deserialize)]
 pub struct State {
     files: BTreeMap<PathBuf, Snapshot>,
@@ -93,6 +100,81 @@ impl State {
         }
         let old = std::mem::replace(&mut self.files, next);
         self.totals().inspect_err(|_| self.files = old)
+    }
+
+    /// Per-file resilient scan: if a single file is locked or mid-write on Windows,
+    /// keep its previous snapshot instead of failing the entire scan.
+    pub fn scan_resilient(
+        &mut self,
+        home: &Path,
+        appdata: &Path,
+        extra_codex: &[PathBuf],
+        full: bool,
+    ) -> Result<ScanReport> {
+        let mut next = BTreeMap::new();
+        let mut discovered = BTreeMap::new();
+        let mut skipped = vec![];
+        for (path, provider) in discover_with_extra(home, appdata, extra_codex)? {
+            *discovered.entry(provider).or_insert(0) += 1;
+            let Ok((mtime_ns, size)) = stamp(&path) else {
+                if let Some(old) = self.files.get(&path) {
+                    next.insert(path.clone(), old.clone());
+                }
+                skipped.push(
+                    path.file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("unknown")
+                        .to_owned(),
+                );
+                continue;
+            };
+            if let Some(old) = self
+                .files
+                .get(&path)
+                .filter(|s| !full && (s.mtime_ns, s.size, s.provider) == (mtime_ns, size, provider))
+            {
+                next.insert(path, old.clone());
+                continue;
+            }
+            let parsed = parse(&path, provider).and_then(|rows| {
+                ensure!(
+                    stamp(&path)? == (mtime_ns, size),
+                    "日志正在写入，请稍后重试"
+                );
+                Ok(rows)
+            });
+            match parsed {
+                Ok(rows) => {
+                    next.insert(
+                        path,
+                        Snapshot {
+                            mtime_ns,
+                            size,
+                            provider,
+                            rows,
+                        },
+                    );
+                }
+                Err(_) => {
+                    if let Some(old) = self.files.get(&path) {
+                        next.insert(path.clone(), old.clone());
+                    }
+                    skipped.push(
+                        path.file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("unknown")
+                            .to_owned(),
+                    );
+                }
+            }
+        }
+        let old = std::mem::replace(&mut self.files, next);
+        let rows = self.totals().inspect_err(|_| self.files = old)?;
+        Ok(ScanReport {
+            rows,
+            discovered,
+            skipped,
+        })
     }
 
     /// The journal covers every unacknowledged key, including partial uploads.

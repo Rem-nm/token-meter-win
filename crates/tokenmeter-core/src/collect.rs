@@ -2,7 +2,7 @@ use super::*;
 use chrono::{DateTime, Datelike, NaiveDateTime, Utc};
 use serde_json::Value;
 use std::{
-    fs::File,
+    fs::{self, File},
     io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
 };
@@ -43,22 +43,95 @@ fn basename(path: &Path) -> &str {
 fn parent(path: &Path) -> &Path {
     path.parent().unwrap_or(path)
 }
+fn is_electron_cache(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "cache"
+            | "code cache"
+            | "gpucache"
+            | "dawncache"
+            | "dawngraphitecache"
+            | "dawnwebgpucache"
+            | "crashpad"
+            | "blob_storage"
+            | "service worker"
+            | "session storage"
+            | "local storage"
+            | "indexeddb"
+            | "network"
+            | "webstorage"
+            | "shared dictionary"
+    )
+}
+
 pub fn discover(home: &Path, appdata: &Path) -> Result<BTreeMap<PathBuf, Provider>> {
+    discover_with_extra(home, appdata, &[])
+}
+
+pub fn discover_with_extra(
+    home: &Path,
+    appdata: &Path,
+    extra_codex: &[PathBuf],
+) -> Result<BTreeMap<PathBuf, Provider>> {
     use Provider::*;
+    let mut roots: Vec<(PathBuf, Provider, bool)> = vec![
+        (home.join(".gemini/antigravity-cli/brain"), Antigravity, false),
+        (home.join(".gemini/antigravity/brain"), Antigravity, false),
+        (appdata.join("Antigravity"), Antigravity, true),
+        (home.join(".codex/sessions"), Codex, false),
+        (home.join(".codex/archived_sessions"), Codex, false),
+        (appdata.join("Codex/sessions"), Codex, false),
+        (appdata.join("Codex/archived_sessions"), Codex, false),
+        (home.join(".claude/projects"), ClaudeCode, false),
+        (home.join(".dsh/sessions"), Dsh, false),
+    ];
+    if let Some(codex_home) = std::env::var_os("CODEX_HOME").filter(|v| !v.is_empty()) {
+        let base = PathBuf::from(codex_home);
+        roots.push((base.join("sessions"), Codex, false));
+        roots.push((base.join("archived_sessions"), Codex, false));
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+        let base = PathBuf::from(local).join("Codex");
+        roots.push((base.join("sessions"), Codex, false));
+        roots.push((base.join("archived_sessions"), Codex, false));
+    }
+    if let Some(claude_home) = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|v| !v.is_empty()) {
+        roots.push((PathBuf::from(claude_home).join("projects"), ClaudeCode, false));
+    }
+    for dir in extra_codex {
+        let s = dir.join("sessions");
+        let a = dir.join("archived_sessions");
+        if s.is_dir() || a.is_dir() {
+            if s.is_dir() {
+                roots.push((s, Codex, false));
+            }
+            if a.is_dir() {
+                roots.push((a, Codex, false));
+            }
+        } else {
+            roots.push((dir.clone(), Codex, false));
+        }
+    }
     let mut files = BTreeMap::new();
-    for (root, provider) in [
-        (home.join(".gemini/antigravity-cli/brain"), Antigravity),
-        (home.join(".gemini/antigravity/brain"), Antigravity),
-        (appdata.join("Antigravity"), Antigravity),
-        (home.join(".codex/sessions"), Codex),
-        (home.join(".claude/projects"), ClaudeCode),
-        (home.join(".dsh/sessions"), Dsh),
-    ] {
-        if !root.try_exists()? {
+    let mut seen_roots = BTreeSet::new();
+    for (root, provider, skip_cache) in roots {
+        if !root.try_exists().unwrap_or(false) {
             continue;
         }
-        for entry in WalkDir::new(root).follow_root_links(false) {
-            let entry = entry?;
+        let key = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+        if !seen_roots.insert((key, provider)) {
+            continue;
+        }
+        let walker = WalkDir::new(&root)
+            .follow_root_links(false)
+            .into_iter()
+            .filter_entry(move |e| {
+                !(skip_cache && e.file_type().is_dir() && is_electron_cache(basename(e.path())))
+            });
+        for entry in walker {
+            let Ok(entry) = entry else {
+                continue;
+            };
             if !entry.file_type().is_file() {
                 continue;
             }
@@ -175,6 +248,9 @@ pub fn parse(path: &Path, provider: Provider) -> Result<Vec<Bucket>> {
     let mut session = stem.to_owned();
     let mut model = String::from("codex-unknown");
     let mut prev: Option<[u64; 6]> = None;
+    let mut codex_events = 0usize;
+    let mut codex_records: Vec<Bucket> = vec![];
+    let mut seen_resp = BTreeSet::new();
     let mut seen = BTreeSet::new();
     let (mut ids, mut requests, mut messages) = (
         BTreeMap::new(),
@@ -189,7 +265,13 @@ pub fn parse(path: &Path, provider: Provider) -> Result<Vec<Bucket>> {
         Ok(())
     };
     for (i, line) in BufReader::new(source).split(b'\n').enumerate() {
-        let Ok(r) = serde_json::from_slice::<Value>(&line?) else {
+        let raw = line?;
+        let slice = if i == 0 {
+            raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&raw)
+        } else {
+            &raw
+        };
+        let Ok(r) = serde_json::from_slice::<Value>(slice) else {
             continue;
         };
         let p = &r["payload"];
@@ -221,8 +303,45 @@ pub fn parse(path: &Path, provider: Provider) -> Result<Vec<Bucket>> {
                     ],
                 ))?;
             }
-            (Provider::Codex, "session_meta") => session = name(&p["id"], &session).into(),
+            (Provider::Codex, "session_meta") => {
+                let sid = if p["id"].is_string() {
+                    &p["id"]
+                } else {
+                    &p["session_id"]
+                };
+                session = name(sid, &session).into();
+            }
             (Provider::Codex, "turn_context") => model = name(&p["model"], "codex-unknown").into(),
+            (Provider::Codex, "token_usage_record") => {
+                let u = &p["usage"];
+                let Some(ts) = utc(&r["timestamp"]) else {
+                    continue;
+                };
+                if !nonempty(u) {
+                    continue;
+                }
+                if let Some(rid) = mid(&p["response_id"]) {
+                    if !seen_resp.insert(rid.to_owned()) {
+                        continue;
+                    }
+                }
+                let [input, read, write, reason, out, _] = codex_counts(u);
+                if [input, read, write, reason, out].iter().any(|&v| v > 0) {
+                    codex_records.push(event(
+                        provider,
+                        ts,
+                        name(&p["session_id"], &session),
+                        name(&p["model"], &model),
+                        [
+                            input.saturating_sub(read),
+                            read,
+                            write,
+                            reason,
+                            out.saturating_sub(reason),
+                        ],
+                    ));
+                }
+            }
             (Provider::Codex, "event_msg") if p["type"] == "token_count" => {
                 let info = &p["info"];
                 let (total, last) = (&info["total_token_usage"], &info["last_token_usage"]);
@@ -248,6 +367,7 @@ pub fn parse(path: &Path, provider: Provider) -> Result<Vec<Bucket>> {
                 };
                 if delta[..5].iter().any(|&v| v > 0) {
                     let [input, read, write, reason, out, _] = delta;
+                    codex_events += 1;
                     add(event(
                         provider,
                         ts,
@@ -339,6 +459,11 @@ pub fn parse(path: &Path, provider: Provider) -> Result<Vec<Bucket>> {
                 ))?;
             }
             _ => {}
+        }
+    }
+    if codex_events == 0 {
+        for b in codex_records {
+            add(b)?;
         }
     }
     for b in messages.into_values() {

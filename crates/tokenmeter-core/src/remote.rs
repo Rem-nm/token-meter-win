@@ -79,6 +79,50 @@ pub fn endpoint(raw: &str) -> Result<String> {
     Ok(u.as_str().trim_end_matches('/').into())
 }
 
+pub const RATE_URLS: &[&str] = &[
+    "https://open.er-api.com/v6/latest/USD",
+    "https://api.frankfurter.dev/v1/latest?base=USD&symbols=CNY",
+];
+
+pub fn live_rate() -> Result<(f64, String)> {
+    live_rate_from(RATE_URLS)
+}
+
+pub fn live_rate_from(urls: &[&str]) -> Result<(f64, String)> {
+    let client = Client::builder()
+        .redirect(Policy::none())
+        .timeout(Duration::from_secs(10))
+        .user_agent("TokenMeter/1.1")
+        .build()?;
+    let mut last_err = anyhow::anyhow!("无法获取实时汇率");
+    for &raw in urls {
+        let Ok(url) = endpoint(raw) else {
+            continue;
+        };
+        let host = Url::parse(&url)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_owned))
+            .unwrap_or_else(|| "exchange".into());
+        match client.get(&url).send().map_err(|e| e.without_url()) {
+            Ok(resp) => match decode(resp, 65536) {
+                Ok(v) => {
+                    if let Some(rate) = v["rates"]["CNY"]
+                        .as_f64()
+                        .filter(|r| r.is_finite() && (1.0..=30.0).contains(r))
+                    {
+                        let rounded = (rate * 10000.0).round() / 10000.0;
+                        return Ok((rounded, host));
+                    }
+                    last_err = anyhow::anyhow!("汇率响应缺少有效的 CNY 数值");
+                }
+                Err(e) => last_err = e,
+            },
+            Err(e) => last_err = e.into(),
+        }
+    }
+    Err(last_err)
+}
+
 pub struct Remote {
     base: String,
     client: Client,

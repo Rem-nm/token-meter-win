@@ -170,6 +170,15 @@ export function Settings({
                 />
               </label>
             </div>
+            <label className="field">
+              自定义 Codex 目录（可选，支持 WSL 路径）
+              <input
+                disabled={!native}
+                placeholder="默认自动扫描 %USERPROFILE%\.codex 与 %CODEX_HOME%"
+                value={cfg.extra_codex_dir}
+                onChange={(e) => set({ extra_codex_dir: e.target.value })}
+              />
+            </label>
             <div className="flex gap-2">
               <Button
                 disabled={!cfg.server || waiting}
@@ -208,16 +217,50 @@ export function Settings({
             主题
             <Theme value={cfg.theme} set={(theme) => set({ theme })} />
           </div>
-          <label className="field">
-            本机汇率 · 1 USD 兑换 CNY
-            <input
-              type="number"
-              min=".01"
-              step=".01"
-              value={cfg.rate || ""}
-              onChange={(e) => set({ rate: +e.target.value })}
-            />
-          </label>
+          <Toggle
+            label="自动获取实时汇率"
+            checked={cfg.auto_rate}
+            set={(auto_rate) => set({ auto_rate })}
+          />
+          <div className="flex items-end gap-2 mb-2">
+            <label className="field flex-1">
+              USD 兑换 CNY 汇率
+              {cfg.auto_rate && info.status.rate_updated
+                ? ` · 实时 (${info.status.rate_updated.slice(-8)})`
+                : ""}
+              <input
+                type="number"
+                min=".01"
+                step=".0001"
+                disabled={cfg.auto_rate}
+                value={cfg.rate || ""}
+                onChange={(e) => set({ rate: +e.target.value })}
+              />
+            </label>
+            {native && (
+              <Button
+                disabled={waiting}
+                onClick={async () => {
+                  message("");
+                  setWaiting(true);
+                  try {
+                    const r = await invoke<{ rate: number; source: string }>(
+                      "refresh_rate",
+                    );
+                    set({ rate: r.rate });
+                    message(`已获取实时汇率：1 USD = ${r.rate} CNY (${r.source})`);
+                  } catch (e) {
+                    message(String(e));
+                  } finally {
+                    setWaiting(false);
+                  }
+                }}
+              >
+                <RefreshCw size={14} />
+                刷新
+              </Button>
+            )}
+          </div>
           <Toggle
             label="开机自启"
             checked={info.autostart}
@@ -286,6 +329,9 @@ export function Settings({
         <small>
           上次扫描 {info.status.last_scan || "—"}　上次同步{" "}
           {info.status.last_sync || "—"}
+          {info.status.scan_summary
+            ? `　·　已识别文件：${info.status.scan_summary}`
+            : ""}
         </small>
         <div className="logs">
           {info.status.logs.map((log, i) => (

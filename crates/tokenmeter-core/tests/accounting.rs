@@ -423,3 +423,98 @@ fn failed_scan_preserves_previous_snapshot() {
     assert!(state.scan(home, home, false).is_err());
     assert_eq!(previous, state.totals().unwrap());
 }
+
+#[test]
+fn live_rate_primary_and_fallback() {
+    let l1 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let l2 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let u1 = format!("http://{}/fail", l1.local_addr().unwrap());
+    let u2 = format!("http://{}/ok", l2.local_addr().unwrap());
+    let h1 = std::thread::spawn(move || {
+        let (mut s, _) = l1.accept().unwrap();
+        let mut buf = [0; 1024];
+        let _ = s.read(&mut buf);
+        let _ = write!(s, "HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\n\r\n");
+    });
+    let h2 = std::thread::spawn(move || {
+        let (mut s, _) = l2.accept().unwrap();
+        let mut buf = [0; 1024];
+        let _ = s.read(&mut buf);
+        let body = r#"{"rates":{"CNY":6.682196}}"#;
+        let _ = write!(
+            s,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+    });
+    let (rate, host) = live_rate_from(&[&u1, &u2]).unwrap();
+    assert_eq!(rate, 6.6822);
+    assert_eq!(host, "127.0.0.1");
+    h1.join().unwrap();
+    h2.join().unwrap();
+}
+
+#[test]
+fn codex_archived_extra_bom_and_token_usage_record() {
+    let t = tempfile::tempdir().unwrap();
+    let home = t.path();
+    let archived = home.join(".codex/archived_sessions/bom.jsonl");
+    fs::create_dir_all(archived.parent().unwrap()).unwrap();
+    let rec = json!({
+        "timestamp": TS,
+        "type": "token_usage_record",
+        "payload": {
+            "session_id": "arch-1",
+            "response_id": "resp-1",
+            "model": "gpt-6.3-astra",
+            "usage": {
+                "input_tokens": 1000,
+                "cached_input_tokens": 400,
+                "cache_write_input_tokens": 0,
+                "reasoning_output_tokens": 100,
+                "output_tokens": 300,
+                "total_tokens": 1300
+            }
+        }
+    });
+    let mut bytes = vec![0xEF, 0xBB, 0xBF];
+    bytes.extend_from_slice(format!("{rec}\n{rec}\n").as_bytes());
+    fs::write(&archived, bytes).unwrap();
+    let extra_root = home.join("custom-codex");
+    write(&extra_root, "sessions/run.jsonl", &codex());
+
+    let mut state = State::default();
+    let report = state
+        .scan_resilient(home, home, &[extra_root], true)
+        .unwrap();
+    assert_eq!(report.discovered.get(&Provider::Codex), Some(&2));
+    assert!(report.skipped.is_empty());
+    let arch = report
+        .rows
+        .iter()
+        .find(|b| b.key.model == "gpt-6.3-astra")
+        .unwrap();
+    assert_eq!(arch.counts.uncached_input, 600);
+    assert_eq!(arch.counts.cache_read, 400);
+    assert_eq!(arch.counts.reasoning_output, 100);
+    assert_eq!(arch.counts.other_output, 200);
+    assert_eq!(arch.counts.requests, 1);
+}
+
+#[test]
+fn resilient_scan_skips_bad_file_without_blocking_codex() {
+    let t = tempfile::tempdir().unwrap();
+    let home = t.path();
+    let bad = write(home, ".dsh/sessions/chat/usage.zst", &dsh());
+    let mut state = State::default();
+    let first = state.scan_resilient(home, home, &[], false).unwrap();
+    assert_eq!(first.rows.len(), 1);
+    fs::write(&bad, b"corrupt").unwrap();
+    write(home, ".codex/sessions/2026/12/30/ok.jsonl", &codex());
+    let second = state.scan_resilient(home, home, &[], false).unwrap();
+    assert_eq!(second.skipped.len(), 1);
+    assert_eq!(second.discovered.get(&Provider::Codex), Some(&1));
+    assert!(second.rows.iter().any(|b| b.key.provider == Provider::Codex));
+    assert!(second.rows.iter().any(|b| b.key.provider == Provider::Dsh));
+}

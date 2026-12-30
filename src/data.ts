@@ -5,6 +5,8 @@ export type Config = {
   daily: number;
   monthly: number;
   rate: number;
+  auto_rate: boolean;
+  extra_codex_dir: string;
   currency: string;
   theme: string;
   widget: boolean;
@@ -18,6 +20,8 @@ export const defaults: Config = {
   daily: 0,
   monthly: 0,
   rate: 7.25,
+  auto_rate: true,
+  extra_codex_dir: "",
   currency: "USD",
   theme: "system",
   widget: false,
@@ -31,6 +35,9 @@ export type Info = {
     busy: boolean;
     last_scan: string;
     last_sync: string;
+    rate_source: string;
+    rate_updated: string;
+    scan_summary: string;
     error: string;
     logs: string[];
   };
