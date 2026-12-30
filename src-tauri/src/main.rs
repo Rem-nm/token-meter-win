@@ -11,10 +11,13 @@ use serde_json::{json, Value};
 use std::{
     fs,
     path::PathBuf,
-    sync::{mpsc, Arc, Mutex, RwLock},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc, Arc, Mutex, RwLock,
+    },
     time::{Duration, Instant},
 };
-use tauri::{AppHandle, Emitter, Manager, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, WindowEvent};
 use tokenmeter_core::{
     live_rate, save_json, summary, watch_roots, Bucket, EnvDirs, PlatformHit, RootHit, State,
 };
@@ -34,6 +37,8 @@ struct Runtime {
     tx: mpsc::Sender<ScanMode>,
     moved: mpsc::Sender<()>,
     rewatch: mpsc::Sender<()>,
+    hide_gen: AtomicU64,
+    quitting: AtomicBool,
 }
 impl Runtime {
     fn cfg(&self) -> Config {
@@ -520,8 +525,7 @@ fn action(app: AppHandle, name: String) -> Result<(), String> {
         "reset" => desktop::restore(&app, true).map(|_| desktop::remember(&app)),
         "autostart" => desktop::autostart(&app, !desktop::enabled(&app)),
         "quit" => {
-            desktop::remember(&app);
-            app.exit(0);
+            desktop::quit(&app);
             Ok(())
         }
         _ => Err(anyhow::anyhow!("未知操作")),
@@ -653,11 +657,11 @@ fn main() {
                 status: Default::default(),
                 watched_roots: Default::default(),
                 tx,
+                hide_gen: AtomicU64::new(0),
+                quitting: AtomicBool::new(false),
             });
             let handle = app.handle();
             desktop::tray(handle)?;
-            desktop::restore(handle, false)?;
-            desktop::apply_widget_style(handle, &cfg)?;
             if cfg.show_on_start {
                 desktop::show_widget(handle);
             }
@@ -706,6 +710,16 @@ fn main() {
             }
             _ => {}
         })
-        .run(tauri::generate_context!())
-        .expect("TokenMeter startup failed");
+        .build(tauri::generate_context!())
+        .expect("TokenMeter build failed")
+        .run(|app, event| {
+            if let RunEvent::ExitRequested { api, code, .. } = event {
+                let quitting = app
+                    .try_state::<Runtime>()
+                    .is_some_and(|rt| rt.quitting.load(Ordering::SeqCst));
+                if !quitting && code.is_none() {
+                    api.prevent_exit();
+                }
+            }
+        });
 }

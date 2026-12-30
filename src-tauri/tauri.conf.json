@@ -1,7 +1,7 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "TokenMeter",
-  "version": "3.0.1",
+  "version": "3.0.2",
   "identifier": "com.tokenmeter.desktop",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -10,24 +10,7 @@
     "frontendDist": "../dist"
   },
   "app": {
-    "windows": [
-      {
-        "label": "widget",
-        "title": "TokenMeter",
-        "url": "index.html",
-        "width": 392,
-        "height": 600,
-        "minWidth": 300,
-        "minHeight": 112,
-        "transparent": true,
-        "decorations": false,
-        "skipTaskbar": true,
-        "resizable": true,
-        "shadow": false,
-        "center": true,
-        "visible": false
-      }
-    ],
+    "windows": [],
     "security": {
       "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost; img-src 'self' data:; style-src 'self' 'unsafe-inline'; object-src 'none'; frame-src 'none'; base-uri 'none'"
     }

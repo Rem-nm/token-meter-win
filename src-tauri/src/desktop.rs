@@ -1,9 +1,10 @@
 use super::*;
 use serde::Deserialize;
+use std::sync::atomic::Ordering;
 use tauri::{
     menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    LogicalSize, PhysicalPosition, PhysicalSize,
+    LogicalSize, PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
 };
 use tauri_plugin_autostart::ManagerExt;
 
@@ -11,6 +12,11 @@ const DEFAULT_W: f64 = 392.0;
 const DEFAULT_H: f64 = 600.0;
 const COMPACT_W: f64 = 340.0;
 const COMPACT_H: f64 = 128.0;
+const IDLE_DESTROY_SECS: u64 = 15;
+
+// Keep wry defaults (msWebOOUI, msPdfOOUI, msSmartScreenProtection) while disabling
+// unused Chromium subsystems to trim WebView2 working set when the widget is open.
+const WEBVIEW_ARGS: &str = "--disable-background-networking --disable-default-apps --disable-extensions --disable-sync --disable-component-update --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,msEdgeMouseGesture,Translate,BackForwardCache --js-flags=--max-old-space-size=96";
 
 #[derive(Serialize, Deserialize, Default, Clone)]
 struct Geometry {
@@ -36,8 +42,35 @@ fn load_geometry(app: &AppHandle) -> Option<Geometry> {
     serde_json::from_slice(&bytes).ok()
 }
 
-pub fn show_widget(app: &AppHandle) {
+pub fn ensure_widget(app: &AppHandle) -> Result<WebviewWindow> {
     if let Some(w) = app.get_webview_window("widget") {
+        return Ok(w);
+    }
+    let cfg = app.state::<Runtime>().cfg();
+    let w = WebviewWindowBuilder::new(app, "widget", WebviewUrl::App("index.html".into()))
+        .title("TokenMeter")
+        .inner_size(DEFAULT_W, DEFAULT_H)
+        .min_inner_size(300.0, 112.0)
+        .transparent(true)
+        .decorations(false)
+        .skip_taskbar(true)
+        .resizable(true)
+        .shadow(false)
+        .center()
+        .visible(false)
+        .additional_browser_args(WEBVIEW_ARGS)
+        .build()
+        .context("无法创建浮窗")?;
+    let _ = restore(app, false);
+    let _ = apply_widget_style(app, &cfg);
+    Ok(w)
+}
+
+pub fn show_widget(app: &AppHandle) {
+    let rt = app.state::<Runtime>();
+    // Cancel any pending idle WebView2 destruction timer.
+    rt.hide_gen.fetch_add(1, Ordering::SeqCst);
+    if let Ok(w) = ensure_widget(app) {
         let _ = w.show();
         let _ = w.unminimize();
         let _ = w.set_focus();
@@ -48,6 +81,21 @@ pub fn hide_widget(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("widget") {
         remember(app);
         let _ = w.hide();
+        let rt = app.state::<Runtime>();
+        let gen = rt.hide_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let handle = app.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(IDLE_DESTROY_SECS));
+            let rt = handle.state::<Runtime>();
+            if rt.hide_gen.load(Ordering::SeqCst) != gen {
+                return;
+            }
+            if let Some(win) = handle.get_webview_window("widget") {
+                if !win.is_visible().unwrap_or(false) {
+                    let _ = win.destroy();
+                }
+            }
+        });
     }
 }
 
@@ -55,15 +103,16 @@ pub fn toggle_widget(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("widget") {
         if w.is_visible().unwrap_or(false) {
             hide_widget(app);
-        } else {
-            show_widget(app);
+            return;
         }
     }
+    show_widget(app);
 }
 
 pub fn apply_widget_style(app: &AppHandle, cfg: &Config) -> Result<()> {
-    let w = app.get_webview_window("widget").context("浮窗不可用")?;
-    w.set_always_on_top(cfg.top)?;
+    if let Some(w) = app.get_webview_window("widget") {
+        w.set_always_on_top(cfg.top)?;
+    }
     if let Some(checks) = app.try_state::<TrayChecks>() {
         let _ = checks.top.set_checked(cfg.top);
         let _ = checks.show_on_start.set_checked(cfg.show_on_start);
@@ -73,7 +122,7 @@ pub fn apply_widget_style(app: &AppHandle, cfg: &Config) -> Result<()> {
 }
 
 pub fn set_compact(app: &AppHandle, compact: bool) -> Result<()> {
-    let w = app.get_webview_window("widget").context("浮窗不可用")?;
+    let w = ensure_widget(app)?;
     let rt = app.state::<Runtime>();
     let prev = load_geometry(app).unwrap_or_default();
     if compact {
@@ -115,8 +164,18 @@ where
 }
 
 pub fn restore(app: &AppHandle, reset: bool) -> Result<()> {
-    let w = app.get_webview_window("widget").context("浮窗不可用")?;
     let rt = app.state::<Runtime>();
+    if reset {
+        let _ = fs::remove_file(rt.dir.join("widget.json"));
+        let mut cfg = rt.config.lock().unwrap();
+        if cfg.compact {
+            cfg.compact = false;
+            let _ = save_json(&rt.dir.join("config.json"), &*cfg);
+        }
+    }
+    let Some(w) = app.get_webview_window("widget") else {
+        return Ok(());
+    };
     if !reset {
         if let Some(g) = load_geometry(app) {
             if g.width >= 260
@@ -128,13 +187,6 @@ pub fn restore(app: &AppHandle, reset: bool) -> Result<()> {
                 w.set_position(PhysicalPosition::new(g.x, g.y))?;
                 return Ok(());
             }
-        }
-    }
-    {
-        let mut cfg = rt.config.lock().unwrap();
-        if reset && cfg.compact {
-            cfg.compact = false;
-            let _ = save_json(&rt.dir.join("config.json"), &*cfg);
         }
     }
     let compact = rt.cfg().compact;
@@ -198,6 +250,14 @@ pub fn autostart(app: &AppHandle, on: bool) -> Result<()> {
 
 pub fn enabled(app: &AppHandle) -> bool {
     app.autolaunch().is_enabled().unwrap_or(false)
+}
+
+pub fn quit(app: &AppHandle) {
+    remember(app);
+    app.state::<Runtime>()
+        .quitting
+        .store(true, Ordering::SeqCst);
+    app.exit(0);
 }
 
 pub fn tray(app: &AppHandle) -> Result<()> {
@@ -264,12 +324,11 @@ pub fn tray(app: &AppHandle) -> Result<()> {
                 "show_on_start" => toggle_bool(app, |c| c.show_on_start = !c.show_on_start),
                 "top" => toggle_bool(app, |c| c.top = !c.top),
                 "reset" => restore(app, true).map(|_| {
-                    remember(app);
                     show_widget(app);
+                    remember(app);
                 }),
                 "quit" => {
-                    remember(app);
-                    app.exit(0);
+                    quit(app);
                     Ok(())
                 }
                 _ => Ok(()),
