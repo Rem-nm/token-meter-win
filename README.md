@@ -1,4 +1,4 @@
-# TokenMeter Desktop for Windows (v3.0.0)
+# TokenMeter Desktop for Windows (v3.0.1)
 
 Windows 一体化桌面小组件用量看板，采用 **Rust + Tauri v2 + React** 构建。默认托盘静默启动、无边框透明悬浮窗、8 向自由拖放缩放、实时监听本地日志、实时 USD/CNY 汇率、可选多设备同步。
 

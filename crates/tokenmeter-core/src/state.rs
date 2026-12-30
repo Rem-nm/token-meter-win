@@ -60,6 +60,7 @@ pub struct ScanReport {
     pub discovered: BTreeMap<Provider, usize>,
     pub roots: Vec<RootHit>,
     pub skipped: Vec<String>,
+    pub parsed_engine_providers: usize,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -69,6 +70,8 @@ pub struct State {
     merged: Option<Vec<Bucket>>,
     #[serde(default)]
     sources: engine::Sources,
+    #[serde(default)]
+    engine_cache: engine::EngineCache,
     #[serde(default)]
     incomplete: bool,
     #[serde(default)]
@@ -179,7 +182,7 @@ impl State {
                 }
             }
         }
-        let mut engine = engine::scan(home, env, extra, &discovery)?;
+        let mut engine = engine::scan(home, env, extra, &discovery, &self.engine_cache, full)?;
         for (provider, paths) in &engine.sources {
             for path in paths {
                 if std::fs::File::open(path).is_err() && !path.is_dir() {
@@ -313,6 +316,11 @@ impl State {
                 if let Some(paths) = self.sources.get(p) {
                     engine.sources.insert(p.clone(), paths.clone());
                 }
+                if let Some(cached) = self.engine_cache.providers.get(p) {
+                    engine.cache.providers.insert(p.clone(), cached.clone());
+                } else {
+                    engine.cache.providers.remove(p);
+                }
             }
         }
         if skipped.is_empty() {
@@ -352,6 +360,7 @@ impl State {
         self.extra_dirs = extra.to_vec();
         self.files = next;
         self.sources = engine.sources;
+        self.engine_cache = engine.cache;
         self.merged = Some(rows.clone());
         Ok(ScanReport {
             rows,
@@ -359,6 +368,7 @@ impl State {
             discovered,
             roots: engine.roots,
             skipped,
+            parsed_engine_providers: engine.parsed_providers,
         })
     }
 

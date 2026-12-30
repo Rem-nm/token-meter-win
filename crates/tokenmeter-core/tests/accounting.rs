@@ -988,3 +988,93 @@ fn incomplete_scan_defers_pending_and_acknowledged_deletions() {
         );
     }
 }
+
+#[test]
+fn incremental_engine_cache_skips_unchanged_providers() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let codex_file = write(home, ".codex/sessions/run.jsonl", &codex());
+    let gemini_file = home.join(".gemini/tmp/project/chats/session-1.json");
+    fs::create_dir_all(gemini_file.parent().unwrap()).unwrap();
+    let write_gemini = |input: u64| {
+        fs::write(
+            &gemini_file,
+            format!(
+                "{}\n",
+                json!({
+                    "sessionId": "gem-cache",
+                    "projectHash": "project",
+                    "startTime": TS,
+                    "lastUpdated": TS,
+                    "messages": [{
+                        "id": "a",
+                        "timestamp": TS,
+                        "type": "gemini",
+                        "model": "gemini-2.5-pro",
+                        "tokens": {"input": input, "output": 5, "cached": 0, "thoughts": 0, "tool": 0, "total": input + 5}
+                    }]
+                })
+            ),
+        )
+        .unwrap();
+    };
+    write_gemini(10);
+    let qwen_file = home.join(".qwen/projects/test/chats/run.jsonl");
+    fs::create_dir_all(qwen_file.parent().unwrap()).unwrap();
+    fs::write(
+        &qwen_file,
+        format!(
+            "{}\n",
+            json!({
+                "type": "assistant",
+                "model": "qwen3.5-plus",
+                "timestamp": TS,
+                "sessionId": "q-cache",
+                "usageMetadata": {"promptTokenCount": 20, "candidatesTokenCount": 5, "cachedContentTokenCount": 0}
+            })
+        ),
+    )
+    .unwrap();
+
+    let mut state = State::default();
+    let first = state
+        .scan_resilient(home, home, &EnvDirs::default(), &[], false)
+        .unwrap();
+    assert_eq!(first.parsed_engine_providers, 2);
+
+    // Unchanged second scan hits cache for all tokscale providers (0 re-parses).
+    let second = state
+        .scan_resilient(home, home, &EnvDirs::default(), &[], false)
+        .unwrap();
+    assert_eq!(second.parsed_engine_providers, 0);
+    assert_eq!(second.rows, first.rows);
+
+    // Updating only Codex still performs 0 tokscale re-parses (handled by native cache).
+    let mut more_codex = codex();
+    more_codex.push(sample(6, 2));
+    write(home, ".codex/sessions/run.jsonl", &more_codex);
+    assert!(codex_file.exists());
+    let third = state
+        .scan_resilient(home, home, &EnvDirs::default(), &[], false)
+        .unwrap();
+    assert_eq!(third.parsed_engine_providers, 0);
+
+    // Updating only Gemini re-parses ONLY Gemini (1 provider), keeping Qwen cached.
+    write_gemini(12345);
+    let fourth = state
+        .scan_resilient(home, home, &EnvDirs::default(), &[], false)
+        .unwrap();
+    assert_eq!(fourth.parsed_engine_providers, 1);
+    let gem_row = fourth
+        .rows
+        .iter()
+        .find(|r| r.key.provider.id() == "gemini")
+        .unwrap();
+    assert_eq!(gem_row.counts.uncached_input, 12345);
+
+    // Full scan bypasses cache and re-parses both tokscale providers.
+    let fifth = state
+        .scan_resilient(home, home, &EnvDirs::default(), &[], true)
+        .unwrap();
+    assert_eq!(fifth.parsed_engine_providers, 2);
+}

@@ -133,6 +133,127 @@ fn scan_dirs(app: &AppHandle, cfg: &Config) -> Result<(PathBuf, PathBuf, EnvDirs
     Ok((home, roaming, EnvDirs::from_env(), extra))
 }
 
+fn is_noisy_watch_root(
+    path: &std::path::Path,
+    app_dir: &std::path::Path,
+    home: &std::path::Path,
+    roaming: &std::path::Path,
+) -> bool {
+    let norm = |p: &std::path::Path| p.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+    let target = norm(path);
+    let app = norm(app_dir);
+    if target == app || target.starts_with(&(app + "\\")) {
+        return true;
+    }
+    let home_s = norm(home);
+    let roaming_s = norm(roaming);
+    let local_s = std::env::var_os("LOCALAPPDATA")
+        .map(|v| norm(std::path::Path::new(&v)))
+        .unwrap_or_else(|| format!("{home_s}\\appdata\\local"));
+    let broad = [
+        home_s.clone(),
+        format!("{home_s}\\appdata"),
+        roaming_s.clone(),
+        local_s.clone(),
+        format!("{local_s}\\packages"),
+        format!("{home_s}\\.config"),
+        format!("{home_s}\\.local"),
+        format!("{home_s}\\.local\\share"),
+        format!("{roaming_s}\\antigravity"),
+        format!("{roaming_s}\\claude"),
+        format!("{roaming_s}\\code"),
+        format!("{roaming_s}\\code\\user"),
+        format!("{roaming_s}\\code\\user\\globalstorage"),
+        format!("{roaming_s}\\code\\user\\workspacestorage"),
+        format!("{roaming_s}\\cursor"),
+        format!("{roaming_s}\\cursor\\user"),
+        format!("{roaming_s}\\cursor\\user\\globalstorage"),
+        format!("{roaming_s}\\windsurf"),
+        format!("{roaming_s}\\trae"),
+        format!("{roaming_s}\\kiro"),
+        format!("{roaming_s}\\cherrystudio"),
+        format!("{roaming_s}\\devin"),
+    ];
+    broad.iter().any(|b| target == *b)
+}
+
+fn is_relevant_watch_event(event: &notify::Event, app_dir: &std::path::Path) -> bool {
+    if !matches!(
+        event.kind,
+        EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
+    ) {
+        return false;
+    }
+    if event.paths.is_empty() {
+        return false;
+    }
+    let app = app_dir
+        .to_string_lossy()
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+    event.paths.iter().any(|path| {
+        let s = path
+            .to_string_lossy()
+            .replace('/', "\\")
+            .to_ascii_lowercase();
+        if s == app || s.starts_with(&(app.clone() + "\\")) {
+            return false;
+        }
+        for comp in path.components() {
+            let part = comp.as_os_str().to_string_lossy().to_ascii_lowercase();
+            if matches!(
+                part.as_str(),
+                "cache"
+                    | "code cache"
+                    | "gpucache"
+                    | "dawncache"
+                    | "dawngraphitecache"
+                    | "dawnwebgpucache"
+                    | "crashpad"
+                    | "blob_storage"
+                    | "service worker"
+                    | "session storage"
+                    | "local storage"
+                    | "indexeddb"
+                    | "network"
+                    | "webstorage"
+                    | "shared dictionary"
+                    | "cacheddata"
+                    | "cachedextensions"
+                    | "ebwebview"
+                    | "temp"
+                    | "tmp"
+            ) {
+                return false;
+            }
+        }
+        let name = path
+            .file_name()
+            .and_then(|v| v.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if name.ends_with(".tmp") || name.ends_with(".lock") || name.ends_with(".log") {
+            return false;
+        }
+        if name.ends_with("-wal") || name.ends_with("-shm") {
+            return true;
+        }
+        match path
+            .extension()
+            .and_then(|v| v.to_str())
+            .map(|v| v.to_ascii_lowercase())
+            .as_deref()
+        {
+            Some(
+                "jsonl" | "zst" | "zstd" | "json" | "db" | "sqlite" | "sqlite3" | "wal" | "csv"
+                | "ldb" | "sst" | "pb" | "vscdb",
+            ) => true,
+            None => matches!(event.kind, EventKind::Create(_)),
+            _ => false,
+        }
+    })
+}
+
 fn desired_roots(
     app: &AppHandle,
     home: &std::path::Path,
@@ -145,8 +266,9 @@ fn desired_roots(
     let hits = rt.status.lock().unwrap().scan_roots.clone();
     roots.extend(
         hits.into_iter()
+            .filter(|r| r.files > 0)
             .map(|r| PathBuf::from(r.path))
-            .filter(|p| p.is_dir()),
+            .filter(|p| p.is_dir() && !is_noisy_watch_root(p, &rt.dir, home, roaming)),
     );
     roots.sort();
     roots.dedup();
@@ -259,6 +381,11 @@ fn collect(app: &AppHandle, mode: ScanMode) {
 }
 
 fn watch_loop(app: AppHandle, rewatch: mpsc::Receiver<()>) {
+    const QUIET_DEBOUNCE: Duration = Duration::from_secs(4);
+    const MAX_COALESCE: Duration = Duration::from_secs(12);
+    const MIN_COOLDOWN: Duration = Duration::from_secs(20);
+    let app_dir = app.state::<Runtime>().dir.clone();
+    let mut last_trigger: Option<Instant> = None;
     loop {
         let cfg = app.state::<Runtime>().cfg();
         let Ok((home, roaming, env_dirs, extra)) = scan_dirs(&app, &cfg) else {
@@ -266,13 +393,11 @@ fn watch_loop(app: AppHandle, rewatch: mpsc::Receiver<()>) {
             continue;
         };
         let (ev_tx, ev_rx) = mpsc::channel();
+        let filter_dir = app_dir.clone();
         let watcher = RecommendedWatcher::new(
             move |res: notify::Result<notify::Event>| {
                 if let Ok(event) = res {
-                    if matches!(
-                        event.kind,
-                        EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
-                    ) {
+                    if is_relevant_watch_event(&event, &filter_dir) {
                         let _ = ev_tx.send(());
                     }
                 }
@@ -284,23 +409,10 @@ fn watch_loop(app: AppHandle, rewatch: mpsc::Receiver<()>) {
             continue;
         };
         let roots = desired_roots(&app, &home, &roaming, &env_dirs, &extra);
-        let mut registered = vec![];
         for dir in &roots {
-            if watcher.watch(dir, RecursiveMode::Recursive).is_ok() {
-                registered.push(dir.clone());
-            }
+            let _ = watcher.watch(dir, RecursiveMode::Recursive);
         }
-        *app.state::<Runtime>().watched_roots.lock().unwrap() = registered;
-        for base in [
-            home.join(".codex"),
-            home.join(".claude"),
-            home.join(".dsh"),
-            home.join(".gemini/antigravity-cli/brain"),
-        ] {
-            if base.is_dir() && !roots.contains(&base) {
-                let _ = watcher.watch(&base, RecursiveMode::Recursive);
-            }
-        }
+        *app.state::<Runtime>().watched_roots.lock().unwrap() = roots;
         loop {
             if rewatch.try_recv().is_ok() {
                 while rewatch.try_recv().is_ok() {}
@@ -308,7 +420,21 @@ fn watch_loop(app: AppHandle, rewatch: mpsc::Receiver<()>) {
             }
             match ev_rx.recv_timeout(Duration::from_secs(3)) {
                 Ok(()) => {
-                    while ev_rx.recv_timeout(Duration::from_secs(2)).is_ok() {}
+                    let burst_start = Instant::now();
+                    while burst_start.elapsed() < MAX_COALESCE
+                        && ev_rx.recv_timeout(QUIET_DEBOUNCE).is_ok()
+                    {}
+                    if let Some(prev) = last_trigger {
+                        let wait = MIN_COOLDOWN.saturating_sub(prev.elapsed());
+                        if !wait.is_zero() {
+                            if rewatch.recv_timeout(wait).is_ok() {
+                                while rewatch.try_recv().is_ok() {}
+                                break;
+                            }
+                            while ev_rx.try_recv().is_ok() {}
+                        }
+                    }
+                    last_trigger = Some(Instant::now());
                     enqueue(&app, ScanMode::LocalOnly);
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -485,6 +611,8 @@ async fn report(
 }
 
 fn main() {
+    // Cap tokscale-core's background Rayon pool so scans stay gentle on desktop CPUs.
+    let _ = rayon::ThreadPoolBuilder::new().num_threads(2).build_global();
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
             desktop::show_widget(app)
