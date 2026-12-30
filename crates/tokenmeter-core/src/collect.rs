@@ -1,0 +1,348 @@
+use super::*;
+use chrono::{DateTime, Datelike, NaiveDateTime, Utc};
+use serde_json::Value;
+use std::{
+    fs::File,
+    io::{BufRead, BufReader, Read},
+    path::{Path, PathBuf},
+};
+use walkdir::WalkDir;
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum Provider {
+    Antigravity,
+    ClaudeCode,
+    Codex,
+    Dsh,
+}
+impl Provider {
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Antigravity => "antigravity",
+            Self::ClaudeCode => "claude_code",
+            Self::Codex => "codex",
+            Self::Dsh => "dsh",
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Antigravity => "Antigravity",
+            Self::ClaudeCode => "Claude Code",
+            Self::Codex => "Codex",
+            Self::Dsh => "DSH (DeepSeek)",
+        }
+    }
+}
+
+fn basename(path: &Path) -> &str {
+    path.file_name()
+        .and_then(|v| v.to_str())
+        .unwrap_or_default()
+}
+fn parent(path: &Path) -> &Path {
+    path.parent().unwrap_or(path)
+}
+pub fn discover(home: &Path, appdata: &Path) -> Result<BTreeMap<PathBuf, Provider>> {
+    use Provider::*;
+    let mut files = BTreeMap::new();
+    for (root, provider) in [
+        (home.join(".gemini/antigravity-cli/brain"), Antigravity),
+        (home.join(".gemini/antigravity/brain"), Antigravity),
+        (appdata.join("Antigravity"), Antigravity),
+        (home.join(".codex/sessions"), Codex),
+        (home.join(".claude/projects"), ClaudeCode),
+        (home.join(".dsh/sessions"), Dsh),
+    ] {
+        if !root.try_exists()? {
+            continue;
+        }
+        for entry in WalkDir::new(root).follow_root_links(false) {
+            let entry = entry?;
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let path = entry.path();
+            let name = basename(path).to_ascii_lowercase();
+            if match provider {
+                Antigravity => {
+                    name == "transcript.jsonl"
+                        && basename(parent(path)).eq_ignore_ascii_case("logs")
+                        && basename(parent(parent(path))).eq_ignore_ascii_case(".system_generated")
+                }
+                Dsh => [".jsonl", ".zst", ".zstd"]
+                    .iter()
+                    .any(|ext| name.ends_with(ext)),
+                _ => name.ends_with(".jsonl"),
+            } {
+                files.insert(path.to_owned(), provider);
+            }
+        }
+    }
+    Ok(files)
+}
+
+fn name<'a>(v: &'a Value, default: &'a str) -> &'a str {
+    v.as_str()
+        .map(str::trim)
+        .filter(|s| valid_name(s))
+        .unwrap_or(default)
+}
+fn mid(v: &Value) -> Option<&str> {
+    v.as_str().filter(|s| !s.is_empty() && printable(s))
+}
+fn count(v: &Value) -> u64 {
+    v.as_u64()
+        .or_else(|| {
+            v.as_str()
+                .filter(|s| s.len() <= 19 && s.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|s| s.parse().ok())
+        })
+        .filter(|x| *x <= i64::MAX as u64)
+        .unwrap_or_default()
+}
+fn utc(v: &Value) -> Option<DateTime<Utc>> {
+    let s = v.as_str()?;
+    DateTime::parse_from_rfc3339(s)
+        .map(|d| d.to_utc())
+        .ok()
+        .or_else(|| {
+            NaiveDateTime::parse_from_str(&s.replace(' ', "T"), "%Y-%m-%dT%H:%M:%S%.f")
+                .ok()
+                .map(|d| d.and_utc())
+        })
+}
+fn codex_counts(v: &Value) -> [u64; 6] {
+    [
+        "input_tokens",
+        "cached_input_tokens",
+        "cache_write_input_tokens",
+        "reasoning_output_tokens",
+        "output_tokens",
+        "total_tokens",
+    ]
+    .map(|k| count(&v[k]))
+}
+fn nonempty(v: &Value) -> bool {
+    v.as_object().is_some_and(|obj| !obj.is_empty())
+}
+
+fn event(
+    provider: Provider,
+    ts: DateTime<Utc>,
+    session: &str,
+    model: &str,
+    [uncached_input, cache_read, cache_write, reasoning_output, other_output]: [u64; 5],
+) -> Bucket {
+    let session_ids = Some(session.trim())
+        .filter(|s| valid_name(s))
+        .map(String::from)
+        .into_iter()
+        .collect();
+    Bucket {
+        key: Key {
+            provider,
+            bucket_hour: ts.format("%Y-%m-%dT%H:00:00Z").to_string(),
+            model: model.into(),
+        },
+        counts: Counts {
+            uncached_input,
+            cache_read,
+            cache_write,
+            reasoning_output,
+            other_output,
+            requests: 1,
+            session_ids,
+        },
+    }
+}
+
+pub fn parse(path: &Path, provider: Provider) -> Result<Vec<Bucket>> {
+    let file = File::open(path)?;
+    let source: Box<dyn Read> = if provider == Provider::Dsh
+        && path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("zst") || e.eq_ignore_ascii_case("zstd"))
+    {
+        Box::new(zstd::Decoder::new(file)?)
+    } else {
+        Box::new(file)
+    };
+    let stem = path
+        .file_stem()
+        .and_then(|v| v.to_str())
+        .unwrap_or_default();
+    let mut session = stem.to_owned();
+    let mut model = String::from("codex-unknown");
+    let mut prev: Option<[u64; 6]> = None;
+    let mut seen = BTreeSet::new();
+    let (mut ids, mut requests, mut messages) = (
+        BTreeMap::new(),
+        BTreeMap::new(),
+        BTreeMap::<usize, Bucket>::new(),
+    );
+    let mut totals = Totals::new();
+    let mut add = |b: Bucket| -> Result<()> {
+        if b.key.bucket_hour.as_str() >= "2020" && b.key.bucket_hour.len() == 20 {
+            totals.entry(b.key).or_default().add(&b.counts)?;
+        }
+        Ok(())
+    };
+    for (i, line) in BufReader::new(source).split(b'\n').enumerate() {
+        let Ok(r) = serde_json::from_slice::<Value>(&line?) else {
+            continue;
+        };
+        let p = &r["payload"];
+        match (provider, r["type"].as_str().unwrap_or("")) {
+            (Provider::Antigravity, "PLANNER_RESPONSE") => {
+                let Some(ts) = utc(&r["created_at"]) else {
+                    continue;
+                };
+                let logs = parent(path);
+                let dir = if basename(parent(logs)).eq_ignore_ascii_case(".system_generated") {
+                    parent(parent(logs))
+                } else {
+                    logs
+                };
+                add(event(
+                    provider,
+                    ts,
+                    basename(dir),
+                    name(&r["model"], "unknown"),
+                    [
+                        count(&r["input_tokens"]),
+                        count(
+                            r.get("cached_input_tokens")
+                                .unwrap_or(&r["cache_read_tokens"]),
+                        ),
+                        count(&r["cache_creation_input_tokens"]),
+                        count(&r["thoughts_token_count"]),
+                        count(&r["output_tokens"]),
+                    ],
+                ))?;
+            }
+            (Provider::Codex, "session_meta") => session = name(&p["id"], &session).into(),
+            (Provider::Codex, "turn_context") => model = name(&p["model"], "codex-unknown").into(),
+            (Provider::Codex, "event_msg") if p["type"] == "token_count" => {
+                let info = &p["info"];
+                let (total, last) = (&info["total_token_usage"], &info["last_token_usage"]);
+                // Even an undated sample advances the cumulative baseline.
+                let delta = if nonempty(total) {
+                    let curr = codex_counts(total);
+                    match prev.replace(curr) {
+                        None => curr,
+                        Some(old) if old == curr => continue,
+                        Some(old) if curr[5] < old[5] => codex_counts(last),
+                        Some(old) => std::array::from_fn(|j| curr[j].saturating_sub(old[j])),
+                    }
+                } else if nonempty(last) {
+                    let inc = codex_counts(last);
+                    let old = prev.unwrap_or_default();
+                    prev = Some(std::array::from_fn(|j| old[j].saturating_add(inc[j])));
+                    inc
+                } else {
+                    continue;
+                };
+                let Some(ts) = utc(&r["timestamp"]) else {
+                    continue;
+                };
+                if delta[..5].iter().any(|&v| v > 0) {
+                    let [input, read, write, reason, out, _] = delta;
+                    add(event(
+                        provider,
+                        ts,
+                        &session,
+                        &model,
+                        [
+                            input.saturating_sub(read),
+                            read,
+                            write,
+                            reason,
+                            out.saturating_sub(reason),
+                        ],
+                    ))?;
+                }
+            }
+            (Provider::ClaudeCode, "assistant") => {
+                let m = &r["message"];
+                let u = &m["usage"];
+                let Some(ts) = utc(&r["timestamp"]) else {
+                    continue;
+                };
+                if !u.is_object() {
+                    continue;
+                }
+                let (id, req) = (mid(&m["id"]), mid(&r["requestId"]));
+                let key = id
+                    .and_then(|s| ids.get(s))
+                    .or_else(|| req.and_then(|s| requests.get(s)))
+                    .copied()
+                    .unwrap_or(i);
+                if let Some(s) = id {
+                    ids.insert(s.to_owned(), key);
+                }
+                if let Some(s) = req {
+                    requests.insert(s.to_owned(), key);
+                }
+                let b = event(
+                    provider,
+                    ts,
+                    name(&r["sessionId"], stem),
+                    name(&m["model"], "claude-unknown"),
+                    [
+                        count(&u["input_tokens"]),
+                        count(&u["cache_read_input_tokens"]),
+                        count(&u["cache_creation_input_tokens"]),
+                        0,
+                        count(&u["output_tokens"]),
+                    ],
+                );
+                if messages
+                    .get(&key)
+                    .is_none_or(|old| b.counts.tokens() >= old.counts.tokens())
+                {
+                    messages.insert(key, b);
+                }
+            }
+            (Provider::Dsh, "assistant/message") => {
+                let data = &r["data"];
+                let u = &data["usage"];
+                let m = &data["message"];
+                let id = &m["id"];
+                if !u.is_object()
+                    || !(id.is_i64() || id.is_u64() || id.as_str().is_some_and(|v| !v.is_empty()))
+                {
+                    continue;
+                }
+                let Some(ts) = r["time"]
+                    .as_f64()
+                    .and_then(|n| DateTime::from_timestamp_micros((n * 1000.).round() as i64))
+                    .filter(|t| (1..=9999).contains(&t.year()))
+                else {
+                    continue;
+                };
+                if !seen.insert(id.to_string()) {
+                    continue;
+                }
+                add(event(
+                    provider,
+                    ts,
+                    basename(parent(path)),
+                    name(&m["source"]["model"], "deepseek-unknown"),
+                    [
+                        count(&u["inputTokens"]),
+                        count(&u["cacheReadTokens"]),
+                        count(&u["cacheWriteTokens"]),
+                        0,
+                        count(&u["outputTokens"]),
+                    ],
+                ))?;
+            }
+            _ => {}
+        }
+    }
+    for b in messages.into_values() {
+        add(b)?;
+    }
+    Ok(buckets(totals))
+}

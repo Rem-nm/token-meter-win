@@ -1,0 +1,425 @@
+use serde_json::{json, Value};
+use std::{
+    fs,
+    io::{Read, Write},
+    net::TcpListener,
+    path::{Path, PathBuf},
+    process::Command,
+};
+use tokenmeter_core::*;
+const TS: &str = "2026-12-27T16:11:12Z";
+const AG: &str = ".gemini/antigravity-cli/brain/sample/.system_generated/logs/transcript.jsonl";
+fn write(root: &Path, path: &str, rows: &[Value]) -> PathBuf {
+    let p = root.join(path);
+    fs::create_dir_all(p.parent().unwrap()).unwrap();
+    let mut body = String::from("bad json\n");
+    for r in rows {
+        body.push_str(&format!("{r}\n"));
+    }
+    let bytes = if path.ends_with(".zst") || path.ends_with(".zstd") {
+        zstd::encode_all(body.as_bytes(), 1).unwrap()
+    } else {
+        body.into_bytes()
+    };
+    fs::write(&p, bytes).unwrap();
+    p
+}
+fn ag(n: u64) -> Value {
+    json!({"type":"PLANNER_RESPONSE","created_at":"2026-12-28T00:01:00+08:00","model":" gemini-4-neon ",
+    "input_tokens":n,"cache_read_tokens":"8","cache_creation_input_tokens":1,"thoughts_token_count":2,"output_tokens":3})
+}
+fn sample(total: u64, last: u64) -> Value {
+    let usage = |n| {
+        if n == 0 {
+            Value::Null
+        } else {
+            json!({"input_tokens":n*10,"cached_input_tokens":n*4,
+        "cache_write_input_tokens":n,"output_tokens":n*5,"reasoning_output_tokens":n*2,"total_tokens":n*16})
+        }
+    };
+    json!({"type":"event_msg","timestamp":TS,"payload":{"type":"token_count","info":{
+        "total_token_usage":usage(total),"last_token_usage":usage(last)}}})
+}
+fn codex() -> Vec<Value> {
+    vec![
+        json!({"type":"session_meta","payload":{"id":"conversation"}}),
+        json!({"type":"turn_context","payload":{"model":"gpt-6"}}),
+        sample(0, 1),
+        sample(1, 1),
+        sample(2, 1),
+        sample(0, 1),
+        sample(4, 1),
+        sample(4, 1),
+        sample(2, 1),
+    ]
+}
+fn claude() -> Vec<Value> {
+    let row = |id, out, m| {
+        json!({"type":"assistant","requestId":"req","timestamp":TS,"sessionId":"chat",
+        "message":{"id":id,"model":m,"usage":{"input_tokens":3,"cache_read_input_tokens":8,"cache_creation_input_tokens":1,"output_tokens":out}}})
+    };
+    vec![
+        row("", 1, "a"),
+        row("msg", 10, "b"),
+        row("msg", 10, "claude"),
+        row("", 3, "c"),
+    ]
+}
+fn dsh() -> Vec<Value> {
+    let row = |n| {
+        json!({"type":"assistant/message","time":1798387872000i64,"data":{"message":{"id":7,"source":{"model":"deepseek-v4"}},
+        "usage":{"inputTokens":n,"cacheReadTokens":3,"cacheWriteTokens":4,"outputTokens":5}}})
+    };
+    vec![row(2), row(10)]
+}
+#[test]
+fn antigravity_session_and_utc() {
+    let t = tempfile::tempdir().unwrap();
+    let p = write(t.path(), AG, &[ag(4)]);
+    let b = &parse(&p, Provider::Antigravity).unwrap()[0];
+    assert_eq!(b.key.bucket_hour, "2026-12-27T16:00:00Z");
+    assert_eq!(b.key.model, "gemini-4-neon");
+    assert!(b.counts.session_ids.contains("sample"));
+    assert_eq!(b.counts.cache_read, 8);
+}
+#[test]
+fn codex_mixed_reset_and_duplicate() {
+    let t = tempfile::tempdir().unwrap();
+    let p = write(t.path(), "run.jsonl", &codex());
+    let b = &parse(&p, Provider::Codex).unwrap()[0];
+    assert_eq!(
+        b.counts,
+        Counts {
+            uncached_input: 30,
+            cache_read: 20,
+            cache_write: 5,
+            reasoning_output: 10,
+            other_output: 15,
+            requests: 5,
+            session_ids: ["conversation".into()].into()
+        }
+    );
+}
+#[test]
+fn claude_largest_latest_request_alias() {
+    let t = tempfile::tempdir().unwrap();
+    let p = write(t.path(), "a.jsonl", &claude());
+    let rows = parse(&p, Provider::ClaudeCode).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].key.model, "claude");
+    assert_eq!(rows[0].counts.other_output, 10);
+    assert_eq!(rows[0].counts.requests, 1);
+}
+#[test]
+fn dsh_plain_compressed_and_bad_frame() {
+    let t = tempfile::tempdir().unwrap();
+    let paths = ["a.jsonl", "b.zst", "session.v4.jsonl.zstd"]
+        .map(|n| write(t.path(), &format!(".dsh/sessions/chat/{n}"), &dsh()));
+    assert_eq!(discover(t.path(), t.path()).unwrap().len(), 3);
+    for p in &paths {
+        let rows = parse(p, Provider::Dsh).unwrap();
+        assert_eq!(rows[0].counts.uncached_input, 2);
+        assert_eq!(rows[0].counts.requests, 1);
+        assert!(rows[0].counts.session_ids.contains("chat"));
+    }
+    fs::write(&paths[1], b"bad").unwrap();
+    assert!(parse(&paths[1], Provider::Dsh).is_err());
+}
+#[test]
+fn python_reference_parity() {
+    let t = tempfile::tempdir().unwrap();
+    let home = t.path();
+    write(home, AG, &[ag(5)]);
+    write(home, ".codex/sessions/nested/run.JSONL", &codex());
+    write(home, ".claude/projects/test/log.jsonl", &claude());
+    write(home, ".dsh/sessions/chat/session.v4.jsonl.zstd", &dsh());
+    let mut earlier = ag(1);
+    earlier["created_at"] = json!("2026-12-27T15:40:00Z");
+    write(
+        home,
+        "Antigravity/x/.system_generated/logs/Transcript.JSONL",
+        &[ag(7), earlier],
+    );
+    let rows = State::default().scan(home, home, true).unwrap();
+    assert_eq!(rows.len(), 5);
+    let reference =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../win-sync/win_token_sync.py");
+    let actual = serde_json::to_value(rows).unwrap();
+    // Public checkouts run against the same frozen reference output.
+    let frozen: Value = serde_json::from_str(include_str!("synthetic.json")).unwrap();
+    if reference.is_file() {
+        let result = Command::new(if cfg!(windows) { "python" } else { "python3" })
+            .arg("-B")
+            .arg("-c")
+            .arg(
+                r#"
+import importlib.util,sys,json,pathlib
+spec=importlib.util.spec_from_file_location('reference',sys.argv[1])
+w=importlib.util.module_from_spec(spec)
+sys.modules[spec.name]=w
+spec.loader.exec_module(w)
+root=pathlib.Path(sys.argv[2])
+print(json.dumps(w.scan(w.discover(root,root),{},[],{'env':'win-pc'},True,'')[1]))
+"#,
+            )
+            .arg(reference)
+            .arg(home)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let expected: Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(actual, expected);
+        println!("Compared all five hourly buckets with win_token_sync.py");
+    }
+    assert_eq!(actual, frozen);
+}
+#[test]
+fn summary_boundaries_prices_and_53_week_heatmap() {
+    let t = tempfile::tempdir().unwrap();
+    let mut yesterday = ag(1);
+    yesterday["created_at"] = json!("2026-12-27T15:59:59Z");
+    let p = write(t.path(), AG, &[ag(1_000_000), yesterday]);
+    let mut rows = parse(&p, Provider::Antigravity).unwrap();
+    let report = |rows: &[Bucket], range| {
+        summary(rows, range, "win-pc", "all", TS.parse().unwrap()).unwrap()
+    };
+    let s = report(&rows, "24h");
+    assert_eq!(s["headline"]["total_tokens"], 1_000_029);
+    assert_eq!(s["headline"]["session_count"], 1);
+    assert_eq!(s["budget_metrics"]["today_tokens"], 1_000_014);
+    assert_eq!(s["budget_metrics"]["month_tokens"], 1_000_029);
+    assert_eq!(s["totals"]["cache_saved_usd"], 0.000018);
+    assert_eq!(s["series"].as_array().unwrap().len(), 24);
+    assert_eq!(s["series"][23]["label"], "00:00");
+    assert_eq!(s["heatmap_days"].as_array().unwrap().len(), 365);
+    let weeks: std::collections::BTreeSet<_> = s["heatmap_days"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|day| {
+            let date = day["day"]
+                .as_str()
+                .unwrap()
+                .parse::<chrono::NaiveDate>()
+                .unwrap();
+            date.format("%G-%V").to_string()
+        })
+        .collect();
+    assert_eq!(weeks.len(), 53);
+    assert_eq!(s["heatmap_days"][364]["day"], "2026-12-28");
+    assert_eq!(s["by_day"][0]["tokens"], 1_000_014);
+    for (range, len) in [("7d", 7), ("30d", 30), ("90d", 90), ("all", 2)] {
+        assert_eq!(
+            report(&rows, range)["series"].as_array().unwrap().len(),
+            len
+        );
+    }
+    rows[0].key.bucket_hour = "2026-01-01T00:00:00Z".into();
+    assert_eq!(report(&rows, "all")["series_granularity"], "week");
+    rows[0].key.bucket_hour = "2023-01-01T00:00:00Z".into();
+    let all = report(&rows, "all");
+    assert_eq!(all["series_granularity"], "month");
+    assert!(all["heatmap_days"].as_array().unwrap().len() > 1000);
+    assert_eq!(
+        summary(&rows, "7d", "win-pc", "codex", TS.parse().unwrap()).unwrap()["headline"]
+            ["total_tokens"],
+        0
+    );
+}
+#[test]
+fn incremental_deletion_retry_and_isolation() {
+    let t = tempfile::tempdir().unwrap();
+    let h = t.path();
+    let state = h.join("state.json");
+    let server = "https://usage.example.com";
+    let p = write(h, AG, &[ag(1)]);
+    let q = write(h, &AG.replace("sample", "other"), &[ag(2)]);
+    let mut s = State::default();
+    assert_eq!(s.scan(h, h, false).unwrap()[0].counts.uncached_input, 3);
+    s.upload(&state, server, "win-pc", false, |_, _| Ok(()))
+        .unwrap();
+    let mut s = State::load(&state).unwrap();
+    s.scan(h, h, false).unwrap();
+    assert_eq!(
+        s.upload(&state, server, "win-pc", false, |_, _| panic!())
+            .unwrap(),
+        0
+    );
+    write(h, AG, &[ag(123)]);
+    assert_eq!(s.scan(h, h, false).unwrap()[0].counts.uncached_input, 125);
+    fs::remove_file(p).unwrap();
+    assert_eq!(s.scan(h, h, false).unwrap()[0].counts.uncached_input, 2);
+    assert!(s
+        .upload(&state, server, "another", false, |_, _| anyhow::bail!(
+            "offline"
+        ))
+        .is_err());
+    fs::remove_file(q).unwrap();
+    let mut s = State::load(&state).unwrap();
+    assert!(s.scan(h, h, false).unwrap().is_empty());
+    for env in ["win-pc", "another"] {
+        let n = s
+            .upload(&state, server, env, false, |body, n| {
+                let v: Value = serde_json::from_slice(&body)?;
+                assert_eq!(n, 1);
+                assert_eq!(v["buckets"][0]["requests"], 0);
+                assert_eq!(v["buckets"][0]["session_ids"], json!([]));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(n, 1);
+    }
+}
+#[test]
+fn encoded_limits() {
+    let t = tempfile::tempdir().unwrap();
+    let b = parse(&write(t.path(), AG, &[ag(1)]), Provider::Antigravity)
+        .unwrap()
+        .remove(0);
+    assert_eq!(batches("win-pc", &vec![b.clone(); 501]).unwrap().len(), 2);
+    let mut wide = b;
+    wide.counts.session_ids = (0..999)
+        .map(|i| format!("{}{}", i, "字".repeat(250)))
+        .collect();
+    let bodies = batches("win-pc", &vec![wide; 7]).unwrap();
+    assert_eq!(bodies.len(), 2);
+    assert!(bodies.iter().all(|(bytes, _)| bytes.len() <= MAX_BODY));
+}
+#[test]
+fn url_policy() {
+    for host in [
+        "localhost",
+        "127.0.0.1",
+        "10.3.4.5",
+        "172.31.0.2",
+        "192.168.10.2",
+        "100.64.0.0",
+        "100.127.255.255",
+        "node.ts.net",
+        "[::1]",
+        "[fc00::1]",
+        "[fd12::1]",
+    ] {
+        assert!(endpoint(&format!("http://{host}:8080/base")).is_ok());
+    }
+    assert!(endpoint("https://usage.example.com").is_ok());
+    for bad in [
+        "http://usage.example.com",
+        "http://100.128.0.1",
+        "http://172.32.0.1",
+        "http://[fe80::1]",
+        "https://x@localhost",
+        "http://localhost:0",
+        "http://localhost?q",
+        "http://localhost#x",
+        "http://localhost\\x",
+        "ftp://localhost",
+        "http://ts.net",
+        "http://%6cocalhost",
+    ] {
+        assert!(endpoint(bad).is_err(), "{bad}");
+    }
+}
+#[test]
+fn redirects_rejected() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = std::thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        let mut buf = [0; 4096];
+        let _n = sock.read(&mut buf).unwrap();
+        write!(
+            sock,
+            "HTTP/1.1 302 Found\r\nLocation: /elsewhere\r\nContent-Length: 0\r\n\r\n"
+        )
+        .unwrap();
+    });
+    let r = Remote::new(&format!("http://{addr}"), &"x".repeat(5)).unwrap();
+    assert!(r
+        .summary("7d", "all", "all", false)
+        .unwrap_err()
+        .to_string()
+        .contains("302"));
+    handle.join().unwrap();
+}
+
+#[test]
+fn http_contract_and_acknowledgement() {
+    use std::io::{BufRead, BufReader};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/base/", listener.local_addr().unwrap());
+    let service = std::thread::spawn(move || {
+        let reply = summary(&[], "7d", "win-pc", "all", TS.parse().unwrap()).unwrap();
+        for (request, response) in [
+            ("GET /base/api/v1/health", json!({"status":"ok"})),
+            (
+                "GET /base/api/v1/summary?range=7d&env=win-pc&provider=all&refresh=1",
+                reply,
+            ),
+            (
+                "POST /base/api/v1/ingest",
+                json!({"status":"ok","upserted":1}),
+            ),
+            (
+                "POST /base/api/v1/ingest",
+                json!({"status":"ok","upserted":0}),
+            ),
+        ] {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(&sock);
+            let mut headers = String::new();
+            while !headers.ends_with("\r\n\r\n") {
+                assert!(reader.read_line(&mut headers).unwrap() > 0);
+            }
+            assert!(headers.starts_with(request));
+            let lower = headers.to_ascii_lowercase();
+            if !request.ends_with("health") {
+                assert!(lower.contains("authorization: bearer "));
+            }
+            if request.starts_with("POST") {
+                let len = lower
+                    .lines()
+                    .find_map(|s| s.strip_prefix("content-length: "))
+                    .unwrap()
+                    .parse::<usize>()
+                    .unwrap();
+                let mut body = vec![0; len];
+                reader.read_exact(&mut body).unwrap();
+                let payload: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(payload["env"], "win-pc");
+                assert_eq!(payload["buckets"][0]["provider"], "antigravity");
+                assert_eq!(payload["buckets"][0]["requests"], 1);
+            }
+            let bytes = response.to_string();
+            write!(sock,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",bytes.len(),bytes).unwrap();
+        }
+    });
+    let r = Remote::new(&url, &"x".repeat(4)).unwrap();
+    r.health().unwrap();
+    assert_eq!(
+        r.summary("7d", "win-pc", "all", true).unwrap()["range"],
+        "7d"
+    );
+    let t = tempfile::tempdir().unwrap();
+    let rows = parse(&write(t.path(), AG, &[ag(4)]), Provider::Antigravity).unwrap();
+    let (body, n) = batches("win-pc", &rows).unwrap().remove(0);
+    r.ingest(body.clone(), n).unwrap();
+    assert!(r.ingest(body, n).is_err());
+    service.join().unwrap();
+}
+
+#[test]
+fn failed_scan_preserves_previous_snapshot() {
+    let t = tempfile::tempdir().unwrap();
+    let home = t.path();
+    let mut state = State::default();
+    let p = write(home, ".dsh/sessions/chat/usage.zst", &dsh());
+    let previous = state.scan(home, home, false).unwrap();
+    fs::write(p, b"truncated").unwrap();
+    assert!(state.scan(home, home, false).is_err());
+    assert_eq!(previous, state.totals().unwrap());
+}

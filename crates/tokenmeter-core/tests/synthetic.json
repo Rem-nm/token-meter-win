@@ -1,0 +1,73 @@
+[
+  {
+    "bucket_hour": "2026-12-27T15:00:00Z",
+    "cache_read": 8,
+    "cache_write": 1,
+    "model": "gemini-4-neon",
+    "other_output": 3,
+    "provider": "antigravity",
+    "reasoning_output": 2,
+    "requests": 1,
+    "session_ids": [
+      "x"
+    ],
+    "uncached_input": 1
+  },
+  {
+    "bucket_hour": "2026-12-27T16:00:00Z",
+    "cache_read": 16,
+    "cache_write": 2,
+    "model": "gemini-4-neon",
+    "other_output": 6,
+    "provider": "antigravity",
+    "reasoning_output": 4,
+    "requests": 2,
+    "session_ids": [
+      "sample",
+      "x"
+    ],
+    "uncached_input": 12
+  },
+  {
+    "bucket_hour": "2026-12-27T16:00:00Z",
+    "cache_read": 8,
+    "cache_write": 1,
+    "model": "claude",
+    "other_output": 10,
+    "provider": "claude_code",
+    "reasoning_output": 0,
+    "requests": 1,
+    "session_ids": [
+      "chat"
+    ],
+    "uncached_input": 3
+  },
+  {
+    "bucket_hour": "2026-12-27T16:00:00Z",
+    "cache_read": 20,
+    "cache_write": 5,
+    "model": "gpt-6",
+    "other_output": 15,
+    "provider": "codex",
+    "reasoning_output": 10,
+    "requests": 5,
+    "session_ids": [
+      "conversation"
+    ],
+    "uncached_input": 30
+  },
+  {
+    "bucket_hour": "2026-12-27T16:00:00Z",
+    "cache_read": 3,
+    "cache_write": 4,
+    "model": "deepseek-v4",
+    "other_output": 5,
+    "provider": "dsh",
+    "reasoning_output": 0,
+    "requests": 1,
+    "session_ids": [
+      "chat"
+    ],
+    "uncached_input": 2
+  }
+]
