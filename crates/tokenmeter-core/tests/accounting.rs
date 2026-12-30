@@ -518,3 +518,21 @@ fn resilient_scan_skips_bad_file_without_blocking_codex() {
     assert!(second.rows.iter().any(|b| b.key.provider == Provider::Codex));
     assert!(second.rows.iter().any(|b| b.key.provider == Provider::Dsh));
 }
+
+#[test]
+fn codex_msix_container_discovery_and_watch_roots() {
+    let t = tempfile::tempdir().unwrap();
+    let home = t.path();
+    write(
+        home,
+        "AppData/Local/Packages/OpenAI.Codex_2p2nqsd0c76g0/LocalCache/Local/.codex/sessions/2026/12/30/rollout.jsonl",
+        &codex(),
+    );
+    let mut state = State::default();
+    let report = state.scan_resilient(home, home, &[], true).unwrap();
+    assert_eq!(report.discovered.get(&Provider::Codex), Some(&1));
+    assert!(report.roots.iter().any(|r| r.provider == Provider::Codex && r.files == 1));
+    let watched = watch_roots(home, home, &[]);
+    assert_eq!(watched.len(), 1);
+    assert!(watched[0].to_string_lossy().contains("OpenAI.Codex_2p2nqsd0c76g0"));
+}

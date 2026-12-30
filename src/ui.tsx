@@ -1,12 +1,66 @@
 import type { ReactNode, ButtonHTMLAttributes } from "react";
 import * as Switch from "@radix-ui/react-switch";
+import { isTauri } from "@tauri-apps/api/core";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Check, ChevronDown, Monitor, Moon, Sun } from "lucide-react";
+
+type ResizeDir =
+  | "North"
+  | "South"
+  | "East"
+  | "West"
+  | "NorthEast"
+  | "NorthWest"
+  | "SouthEast"
+  | "SouthWest";
+
+const dirs: { dir: ResizeDir; cls: string }[] = [
+  { dir: "North", cls: "rz rz-n" },
+  { dir: "South", cls: "rz rz-s" },
+  { dir: "East", cls: "rz rz-e" },
+  { dir: "West", cls: "rz rz-w" },
+  { dir: "NorthWest", cls: "rz rz-nw" },
+  { dir: "NorthEast", cls: "rz rz-ne" },
+  { dir: "SouthWest", cls: "rz rz-sw" },
+  { dir: "SouthEast", cls: "rz rz-se" },
+];
+
+export function ResizeHandles() {
+  if (!isTauri()) return null;
+  const start = (dir: ResizeDir) => (e: React.PointerEvent) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    getCurrentWindow()
+      .startResizeDragging(dir)
+      .catch(() => {});
+  };
+  return (
+    <>
+      {dirs.map(({ dir, cls }) => (
+        <div
+          key={dir}
+          className={cls}
+          onPointerDown={start(dir)}
+          aria-hidden
+        />
+      ))}
+      <div
+        className="rz-grip"
+        title="拖拽调整小组件大小"
+        onPointerDown={start("SouthEast")}
+        aria-hidden
+      />
+    </>
+  );
+}
+
 export function Button({
   className = "",
   ...props
 }: ButtonHTMLAttributes<HTMLButtonElement>) {
   return <button className={"btn " + className} {...props} />;
 }
+
 export function Seg({
   opts,
   value,
@@ -33,6 +87,7 @@ export function Seg({
     </div>
   );
 }
+
 export function Theme({
   value,
   set,
@@ -44,15 +99,16 @@ export function Theme({
     <Seg
       label="外观"
       opts={{
-        light: <Sun size={16} />,
-        system: <Monitor size={16} />,
-        dark: <Moon size={16} />,
+        light: <Sun size={14} />,
+        system: <Monitor size={14} />,
+        dark: <Moon size={14} />,
       }}
       value={value}
       onChange={set}
     />
   );
 }
+
 export function Card({
   children,
   title,
@@ -67,7 +123,7 @@ export function Card({
   return (
     <section className={"card " + className}>
       {title && (
-        <div className="flex items-center justify-between gap-2 mb-4">
+        <div className="flex items-center justify-between gap-2 mb-3">
           <h2>{title}</h2>
           {tools}
         </div>
@@ -76,6 +132,7 @@ export function Card({
     </section>
   );
 }
+
 export function Select({
   value,
   options,
@@ -100,35 +157,42 @@ export function Select({
           </option>
         ))}
       </select>
-      <ChevronDown className="absolute right-2 pointer-events-none" size={14} />
+      <ChevronDown className="absolute right-2 pointer-events-none" size={13} />
     </label>
   );
 }
+
 export function Toggle({
   label,
+  hint,
   checked,
   set,
 }: {
   label: string;
+  hint?: string;
   checked: boolean;
   set: (v: boolean) => void;
 }) {
   return (
-    <label className="flex items-center justify-between py-2 gap-3">
-      {label}
+    <label className="flex items-center justify-between py-1.5 gap-3 cursor-pointer">
+      <span className="min-w-0">
+        <span className="block text-[13px] font-medium">{label}</span>
+        {hint && <small className="block muted text-[11px]">{hint}</small>}
+      </span>
       <Switch.Root
         aria-label={label}
-        className="switch"
+        className="switch shrink-0"
         checked={checked}
         onCheckedChange={set}
       >
         <Switch.Thumb>
-          <Check size={11} />
+          <Check size={10} />
         </Switch.Thumb>
       </Switch.Root>
     </label>
   );
 }
+
 export function Bar({
   ratio,
   color = "var(--accent)",
@@ -147,6 +211,7 @@ export function Bar({
     </div>
   );
 }
+
 export function Logo() {
   return (
     <span className="logo" aria-hidden>

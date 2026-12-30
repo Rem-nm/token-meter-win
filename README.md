@@ -1,46 +1,32 @@
-# TokenMeter Desktop for Windows
+# TokenMeter Desktop for Windows (v2.0)
 
-Windows 桌面用量看板，采用 Tauri 2、Rust 和 React 构建。支持简体中文界面、本机离线统计、可选的多设备同步、托盘和桌面小组件。
+Windows 一体化桌面小组件用量看板，采用 **Rust + Tauri v2 + React** 构建。默认托盘静默启动、无边框透明悬浮窗、8 向自由拖放缩放、实时监听本地日志、实时 USD/CNY 汇率、可选多设备同步。
 
-A Windows desktop usage dashboard with a Simplified Chinese interface, offline accounting, optional multi-device sync, a system tray and a floating widget.
+A widget-first Windows desktop usage monitor built with Rust, Tauri 2, and React. Starts quietly in the system tray by default, supports 8-way edge resizing, real-time local log watching, live USD/CNY exchange rates, and optional multi-device sync.
 
 ## 安装与使用 / Getting started
 
-从 [Releases](https://github.com/Rem-nm/token-meter-win/releases) 选择 `TokenMeter-Setup.exe` 进行当前用户安装，或解压 `TokenMeter-portable.zip` 并运行 `token-meter.exe`。两种版本都使用 Windows 用户数据目录。需要 Windows 10/11 x64 和系统 WebView2 运行时。不需要 Python、zstd.exe 或 Node.js。
+从 [Releases](https://github.com/Rem-nm/token-meter-win/releases) 下载 `TokenMeter-Setup.exe`（当前用户安装，缺少 WebView2 时自动引导）或 `TokenMeter-portable.zip`。无需 Python、zstd.exe 或 Node.js。
 
-Choose the per-user NSIS installer or extract the portable archive and run `token-meter.exe`. Both versions use the same local Windows profile. The target is Windows 10/11 x64 with the system WebView2 runtime. The NSIS installer can bootstrap WebView2 if missing. All log parsing and decompression run in the native executable.
+- **默认托盘启动**：启动后静默驻留系统托盘；单击托盘图标显示/隐藏浮窗，右键菜单可直接切换「开机自启」「启动时自动显示浮窗」「浮窗置顶」「立即刷新」与「退出」。
+- **自由缩放与折叠**：拖拽浮窗任意边缘或右下角手柄可自由调整大小（自动适配极简条 / 单列小组件 / 双列宽屏看板），也可点击右上角一键折叠成极简条。
+- **全功能内嵌**：在浮窗顶部切换「总览 / 明细 / 设置」即可完成开机自启、实时汇率、服务器同步、预算与日志目录诊断。
+- **实时监听**：使用 Rust `notify` 监听本地日志变化（2 秒防抖自动刷新），同时按配置间隔批量同步至远端服务器。
 
-- 默认使用本机 `win-pc`，启动时扫描，之后每 5 分钟更新。点「预览演示数据」可查看离线样例。关闭主窗口会隐藏到托盘，点击托盘图标可恢复，右键「退出」结束程序。
-- 「总览」中点提供方筛选，再点一次取消。「明细」可切换列表与 53 周热力图，选择「全部」时段加载更早年份。周一在上，四档颜色根据当前指标非零值的四分位数计算。
-- 「预算与设置」可配置每日和每月费用上限、汇率、同步间隔及小组件。预算以 USD 保存，0 表示不限。预测按当月截至更新日的平均费用估算。启用开机自启后以 `--autostart` 静默启动。拖动小组件标题栏移动，拖动边框调整大小。
+## 日志来源与隐私 / Data and privacy
 
-Local scans start on launch and repeat every five minutes by default. Choose **预览演示数据** for synthetic usage. Closing the dashboard leaves the app running. Use the tray icon to restore the window or **退出** to exit. The optional logon entry uses the current user's Run key. Drag the widget header to move it. Its size, position, visibility, opacity and topmost preference persist.
-
-Filter by provider in **总览** and switch between lists and the calendar in **明细**. Choose **全部** for older years. The Monday-first heatmap shades nonzero values by quartile. Daily and monthly spending limits under **预算与设置** are advisory and stored in USD. Zero disables a limit. Month-end projection uses average daily spend through the update date.
-
-## 数据和隐私 / Data and privacy
-
-| Provider | Sources relative to the user profile |
+| Provider | Discovered paths on Windows |
 | --- | --- |
-| Antigravity | `.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript.jsonl`, legacy `.gemini/antigravity/brain` and `%APPDATA%/Antigravity` |
-| Codex | `.codex/sessions/**/*.jsonl` |
-| Claude Code | `.claude/projects/**/*.jsonl` |
+| Antigravity | `.gemini/antigravity-cli/brain`, `.gemini/antigravity/brain`, `%APPDATA%/Antigravity` |
+| Codex | `.codex/{sessions,archived_sessions}`, `%CODEX_HOME%`, `%APPDATA%/Codex`, `%LOCALAPPDATA%/Codex`, Windows Store/MSIX `%LOCALAPPDATA%/Packages/OpenAI.Codex_*`, plus custom path (including WSL UNC paths) |
+| Claude Code | `.claude/projects`, `%CLAUDE_CONFIG_DIR%/projects` |
 | DSH | `.dsh/sessions/**/*.{jsonl,zst,zstd}` |
 
-默认无需联网。可选填写服务器根地址（示例 `https://usage.example.com`）及 API Token，点击「测试连接」并保存。请为每台设备设置唯一环境名，避免覆盖其他设备。首次同步会上传全部已发现历史的小时汇总及会话 ID，不上传原始日志或对话。选择「清除连接」后保存可停用上报并删除旧凭据。请勿分享应用数据目录。
+- 仅上报环境名、提供方、UTC 小时、模型、token 计数与会话 ID，绝不上传原始日志或对话内容。
+- API Token 存入 Windows 凭据管理器（`keyring` `windows-native`），不落盘明文。
+- 实时汇率默认每 6 小时从 `open.er-api.com`（备用 `api.frankfurter.dev`）拉取 USD→CNY，可在设置中关闭并手动指定。
 
-Server setup is optional. Give each device a unique environment name. **测试连接** checks health and an authenticated 24-hour summary. Saving starts automatic uploads. The device selector offers local data, all devices and reported environments. Unreachable servers fall back to local figures with a visible notice. Demo rows are never uploaded.
-
-- Only environment, provider, UTC hour, model, usage counters and session IDs are sent. The first upload includes all discovered history. Changed or deleted logs replace previous totals, including zero replacements. Failed batches retry on the next scan. Keep separate environments for separate writers.
-- HTTP is limited to loopback, RFC1918 addresses, Tailscale addresses and subdomains, and IPv6 ULA. Use HTTPS on public networks. Redirects are rejected. The token is stored in Windows Credential Manager. Storage errors are reported without a plaintext fallback.
-- `%LOCALAPPDATA%/com.tokenmeter.desktop` contains preferences, window geometry, source paths, per-file aggregates, session IDs, sync checkpoints and pending keys. Keep this directory private. The portable app also uses this directory.
-- Reports follow the server's UTC+8 calendar. Pricing uses the longest matching model prefix in [pricing.json](crates/tokenmeter-core/pricing.json). Unknown models contribute tokens at zero estimated cost. Local CNY conversion uses the configured rate. Remote reports supply their own rate.
-
-## 开发与验证 / Development
-
-使用 Rust stable、Node.js 24、Visual Studio C++ Build Tools、Windows SDK 和 WebView2。核心库可在 Linux 或 Windows 上单独测试。
-
-Use stable Rust with the MSVC toolchain, Node.js 24, Visual Studio C++ Build Tools, the Windows SDK and WebView2 for desktop builds. Run from the repository root.
+## 开发与构建 / Development
 
 ```sh
 cargo test -p tokenmeter-core
@@ -49,13 +35,5 @@ npm ci
 npx tsc --noEmit
 npm test
 npm run build
-npm run tauri dev
-```
-
-`npm run dev` alone opens the browser preview with simulated usage. The standalone Rust tests use synthetic fixtures and a frozen reference result. In a checkout next to `../win-sync/win_token_sync.py`, the parity test also runs that reference with Python and its Zstandard decoder. These are development-only tools.
-
-```sh
 npm run tauri -- build --bundles nsis
 ```
-
-[Windows CI](.github/workflows/build-windows.yml) checks the core and frontend, builds NSIS, and archives the executable with this README. Push a `v*` tag to publish both release assets. Before release, test single-instance activation, tray close and quit, credential storage, silent logon, widget restoration across DPI changes, installer upgrades and the extracted portable build on Windows.

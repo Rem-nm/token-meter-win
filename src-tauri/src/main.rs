@@ -5,6 +5,7 @@ mod desktop;
 use anyhow::{Context, Result};
 use chrono::{Local, Utc};
 use config::Config;
+use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::{
@@ -14,15 +15,24 @@ use std::{
     time::Duration,
 };
 use tauri::{AppHandle, Emitter, Manager, WindowEvent};
-use tokenmeter_core::{live_rate, save_json, summary, Bucket, Provider, State};
+use tokenmeter_core::{
+    live_rate, save_json, summary, watch_roots, Bucket, Provider, RootHit, State,
+};
+
+#[derive(Clone, Copy, Debug)]
+pub enum ScanMode {
+    LocalOnly,
+    Sync { full: bool },
+}
 
 struct Runtime {
     dir: PathBuf,
     config: Mutex<Config>,
     rows: RwLock<Arc<Vec<Bucket>>>,
     status: Mutex<Status>,
-    tx: mpsc::Sender<bool>,
+    tx: mpsc::Sender<ScanMode>,
     moved: mpsc::Sender<()>,
+    rewatch: mpsc::Sender<()>,
 }
 impl Runtime {
     fn cfg(&self) -> Config {
@@ -38,6 +48,7 @@ struct Status {
     rate_source: String,
     rate_updated: String,
     scan_summary: String,
+    scan_roots: Vec<RootHit>,
     error: String,
 }
 fn notify(app: &AppHandle, reload: bool) {
@@ -52,8 +63,8 @@ fn log(app: &AppHandle, message: String) {
     status.logs.insert(0, format!("{}  {}", clock(), message));
     status.logs.truncate(20);
 }
-fn enqueue(app: &AppHandle, full: bool) {
-    let _ = app.state::<Runtime>().tx.send(full);
+pub fn enqueue(app: &AppHandle, mode: ScanMode) {
+    let _ = app.state::<Runtime>().tx.send(mode);
 }
 fn tooltip(app: &AppHandle, metrics: &Value) {
     let rt = app.state::<Runtime>();
@@ -94,9 +105,7 @@ fn fetch_and_apply_rate(app: &AppHandle) -> Result<(f64, String)> {
     Ok((rate, source))
 }
 
-fn collect(app: &AppHandle, full: bool) -> Result<()> {
-    let rt = app.state::<Runtime>();
-    let cfg = rt.cfg();
+fn scan_dirs(app: &AppHandle, cfg: &Config) -> Result<(PathBuf, PathBuf, Vec<PathBuf>)> {
     let home = app.path().home_dir()?;
     let roaming = std::env::var_os("APPDATA")
         .map(PathBuf::from)
@@ -106,6 +115,14 @@ fn collect(app: &AppHandle, full: bool) -> Result<()> {
     } else {
         vec![PathBuf::from(cfg.extra_codex_dir.trim())]
     };
+    Ok((home, roaming, extra))
+}
+
+fn collect(app: &AppHandle, mode: ScanMode) -> Result<()> {
+    let rt = app.state::<Runtime>();
+    let cfg = rt.cfg();
+    let (home, roaming, extra) = scan_dirs(app, &cfg)?;
+    let full = matches!(mode, ScanMode::Sync { full: true });
     let path = rt.dir.join("state.json");
     let mut state = State::load(&path).context("无法读取扫描状态")?;
     if rt.rows.read().unwrap().is_empty() {
@@ -144,10 +161,14 @@ fn collect(app: &AppHandle, full: bool) -> Result<()> {
         let mut s = rt.status.lock().unwrap();
         s.last_scan = clock();
         s.scan_summary = scan_summary.clone();
+        s.scan_roots = report.roots;
     }
     tooltip(app, &metrics);
     notify(app, true);
     save_json(&path, &state).context("无法保存扫描状态")?;
+    if matches!(mode, ScanMode::LocalOnly) {
+        return Ok(());
+    }
     if cfg.server.is_empty() {
         log(
             app,
@@ -167,13 +188,84 @@ fn collect(app: &AppHandle, full: bool) -> Result<()> {
     }
     Ok(())
 }
-fn worker(app: AppHandle, rx: mpsc::Receiver<bool>) {
+
+fn watch_loop(app: AppHandle, rewatch: mpsc::Receiver<()>) {
+    loop {
+        let cfg = app.state::<Runtime>().cfg();
+        let Ok((home, roaming, extra)) = scan_dirs(&app, &cfg) else {
+            if rewatch.recv_timeout(Duration::from_secs(60)).is_err() {
+                continue;
+            }
+            continue;
+        };
+        let (ev_tx, ev_rx) = mpsc::channel();
+        let watcher = RecommendedWatcher::new(
+            move |res: notify::Result<notify::Event>| {
+                if let Ok(event) = res {
+                    if matches!(
+                        event.kind,
+                        EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
+                    ) {
+                        let _ = ev_tx.send(());
+                    }
+                }
+            },
+            notify::Config::default(),
+        );
+        let Ok(mut watcher) = watcher else {
+            let _ = rewatch.recv_timeout(Duration::from_secs(300));
+            continue;
+        };
+        let mut dirs = watch_roots(&home, &roaming, &extra);
+        // Also watch base parent dirs so newly created sessions folders are detected immediately.
+        for base in [
+            home.join(".codex"),
+            home.join(".claude"),
+            home.join(".dsh"),
+            home.join(".gemini/antigravity-cli/brain"),
+        ] {
+            if base.is_dir() && !dirs.contains(&base) {
+                dirs.push(base);
+            }
+        }
+        for dir in &dirs {
+            let _ = watcher.watch(dir, RecursiveMode::Recursive);
+        }
+        loop {
+            if rewatch.try_recv().is_ok() {
+                while rewatch.try_recv().is_ok() {}
+                break;
+            }
+            match ev_rx.recv_timeout(Duration::from_secs(3)) {
+                Ok(()) => {
+                    // Debounce rapid writes for 2 seconds before fast local scan.
+                    while ev_rx.recv_timeout(Duration::from_secs(2)).is_ok() {}
+                    enqueue(&app, ScanMode::LocalOnly);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+    }
+}
+
+fn merge_mode(a: ScanMode, b: ScanMode) -> ScanMode {
+    match (a, b) {
+        (ScanMode::Sync { full: f1 }, ScanMode::Sync { full: f2 }) => {
+            ScanMode::Sync { full: f1 || f2 }
+        }
+        (ScanMode::Sync { full }, _) | (_, ScanMode::Sync { full }) => ScanMode::Sync { full },
+        _ => ScanMode::LocalOnly,
+    }
+}
+
+fn worker(app: AppHandle, rx: mpsc::Receiver<ScanMode>) {
     let rt = app.state::<Runtime>();
-    let mut full = false;
+    let mut mode = ScanMode::Sync { full: false };
     loop {
         rt.status.lock().unwrap().busy = true;
         notify(&app, false);
-        let result = collect(&app, full);
+        let result = collect(&app, mode);
         let error = result.err().map(|e| e.to_string()).unwrap_or_default();
         if !error.is_empty() {
             log(&app, error.clone());
@@ -184,37 +276,54 @@ fn worker(app: AppHandle, rx: mpsc::Receiver<bool>) {
             s.error = error;
         }
         notify(&app, true);
-        full = match rx.recv_timeout(Duration::from_secs(rt.cfg().minutes.clamp(1, 1440) * 60)) {
+        let next = match rx.recv_timeout(Duration::from_secs(rt.cfg().minutes.clamp(1, 1440) * 60)) {
             Ok(request) => request,
-            Err(mpsc::RecvTimeoutError::Timeout) => false,
+            Err(mpsc::RecvTimeoutError::Timeout) => ScanMode::Sync { full: false },
             Err(_) => return,
         };
-        for request in rx.try_iter() {
-            full |= request;
-        }
+        mode = rx.try_iter().fold(next, merge_mode);
     }
 }
 
 #[tauri::command]
 fn info(app: AppHandle) -> Value {
     let rt = app.state::<Runtime>();
-    json!({"config":rt.cfg(),"status":&*rt.status.lock().unwrap(),"autostart":desktop::enabled(&app)})
+    json!({
+        "config": rt.cfg(),
+        "status": &*rt.status.lock().unwrap(),
+        "autostart": desktop::enabled(&app)
+    })
 }
 #[tauri::command]
 fn scan(app: AppHandle, full: bool) {
-    enqueue(&app, full)
+    enqueue(&app, ScanMode::Sync { full })
 }
 #[tauri::command]
 fn action(app: AppHandle, name: String) -> Result<(), String> {
     match name.as_str() {
-        "open" => {
-            desktop::main_window(&app);
+        "show" => {
+            desktop::show_widget(&app);
             Ok(())
         }
-        "hide" => desktop::widget_visible(&app, false),
-        "show" => desktop::widget_visible(&app, true),
+        "hide" => {
+            desktop::hide_widget(&app);
+            Ok(())
+        }
+        "toggle" => {
+            desktop::toggle_widget(&app);
+            Ok(())
+        }
+        "compact" => desktop::set_compact(&app, true),
+        "expand" => desktop::set_compact(&app, false),
+        "pin" => desktop::toggle_bool(&app, |c| c.top = !c.top),
+        "show_on_start" => desktop::toggle_bool(&app, |c| c.show_on_start = !c.show_on_start),
         "reset" => desktop::restore(&app, true).map(|_| desktop::remember(&app)),
         "autostart" => desktop::autostart(&app, !desktop::enabled(&app)),
+        "quit" => {
+            desktop::remember(&app);
+            app.exit(0);
+            Ok(())
+        }
         _ => Err(anyhow::anyhow!("未知操作")),
     }
     .map_err(|e| e.to_string())
@@ -236,10 +345,14 @@ async fn configure(app: AppHandle, config: Config, token: String) -> Result<(), 
             || previous.env != config.env
             || previous.extra_codex_dir != config.extra_codex_dir
             || !token.is_empty();
+        let rewatch_needed = previous.extra_codex_dir != config.extra_codex_dir;
         let turned_auto_rate = !previous.auto_rate && config.auto_rate;
         config::save(&app, config, &token)?;
+        if rewatch_needed {
+            let _ = app.state::<Runtime>().rewatch.send(());
+        }
         if rescan {
-            enqueue(&app, false);
+            enqueue(&app, ScanMode::Sync { full: false });
         }
         if turned_auto_rate {
             let handle = app.clone();
@@ -293,7 +406,7 @@ async fn report(
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
-            desktop::main_window(app)
+            desktop::show_widget(app)
         }))
         .plugin(
             tauri_plugin_autostart::Builder::new()
@@ -320,8 +433,10 @@ fn main() {
             };
             let (tx, rx) = mpsc::channel();
             let (moved, geometry_events) = mpsc::channel();
+            let (rewatch_tx, rewatch_rx) = mpsc::channel();
             app.manage(Runtime {
                 moved,
+                rewatch: rewatch_tx,
                 dir,
                 config: Mutex::new(cfg.clone()),
                 rows: Default::default(),
@@ -331,12 +446,11 @@ fn main() {
             let handle = app.handle();
             desktop::tray(handle)?;
             desktop::restore(handle, false)?;
-            desktop::apply_widget(handle, &cfg)?;
-            if !std::env::args_os().any(|arg| arg == "--autostart") {
-                desktop::main_window(handle);
+            desktop::apply_widget_style(handle, &cfg)?;
+            if cfg.show_on_start {
+                desktop::show_widget(handle);
             }
             let geometry_app = handle.clone();
-            // Coalesce resize and move events so dragging never blocks on a disk flush.
             std::thread::spawn(move || {
                 while geometry_events.recv().is_ok() {
                     while geometry_events
@@ -353,6 +467,8 @@ fn main() {
                 }
                 std::thread::sleep(Duration::from_secs(6 * 3600));
             });
+            let watch_app = handle.clone();
+            std::thread::spawn(move || watch_loop(watch_app, rewatch_rx));
             let handle = handle.clone();
             std::thread::spawn(move || worker(handle, rx));
             Ok(())
@@ -360,17 +476,13 @@ fn main() {
         .on_window_event(|w, event| match event {
             WindowEvent::CloseRequested { api, .. } => {
                 api.prevent_close();
-                if w.label() == "widget" {
-                    let _ = desktop::widget_visible(w.app_handle(), false);
-                } else {
-                    let _ = w.hide();
-                }
+                desktop::hide_widget(w.app_handle());
             }
-            WindowEvent::Moved(_) | WindowEvent::Resized(_)
-                if w.label() == "widget" && w.is_visible().unwrap_or(false) =>
-            {
-                if let Some(rt) = w.try_state::<Runtime>() {
-                    let _ = rt.moved.send(());
+            WindowEvent::Moved(_) | WindowEvent::Resized(_) => {
+                if w.is_visible().unwrap_or(false) {
+                    if let Some(rt) = w.try_state::<Runtime>() {
+                        let _ = rt.moved.send(());
+                    }
                 }
             }
             _ => {}

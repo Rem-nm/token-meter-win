@@ -42,6 +42,7 @@ struct Destination {
 pub struct ScanReport {
     pub rows: Vec<Bucket>,
     pub discovered: BTreeMap<Provider, usize>,
+    pub roots: Vec<RootHit>,
     pub skipped: Vec<String>,
 }
 
@@ -114,7 +115,8 @@ impl State {
         let mut next = BTreeMap::new();
         let mut discovered = BTreeMap::new();
         let mut skipped = vec![];
-        for (path, provider) in discover_with_extra(home, appdata, extra_codex)? {
+        let (found, roots) = discover_with_diagnostics(home, appdata, extra_codex)?;
+        for (path, provider) in found {
             *discovered.entry(provider).or_insert(0) += 1;
             let Ok((mtime_ns, size)) = stamp(&path) else {
                 if let Some(old) = self.files.get(&path) {
@@ -173,6 +175,7 @@ impl State {
         Ok(ScanReport {
             rows,
             discovered,
+            roots,
             skipped,
         })
     }

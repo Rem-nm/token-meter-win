@@ -17,7 +17,8 @@ pub struct Config {
     pub extra_codex_dir: String,
     pub theme: String,
     pub currency: String,
-    pub widget: bool,
+    pub show_on_start: bool,
+    pub compact: bool,
     pub top: bool,
     pub opacity: f64,
 }
@@ -34,7 +35,8 @@ impl Default for Config {
             extra_codex_dir: String::new(),
             theme: "system".into(),
             currency: "USD".into(),
-            widget: false,
+            show_on_start: false,
+            compact: false,
             top: true,
             opacity: 0.96,
         }
@@ -82,7 +84,7 @@ pub fn save(app: &AppHandle, mut cfg: Config, token: &str) -> Result<()> {
     save_json(&runtime.dir.join("config.json"), &cfg)?;
     let previous = std::mem::replace(&mut *current, cfg.clone());
     drop(current);
-    desktop::apply_widget(app, &cfg)?;
+    desktop::apply_widget_style(app, &cfg)?;
     notify(app, false);
     if !previous.server.is_empty() && previous.server != cfg.server {
         match entry(&previous.server)?.delete_credential() {

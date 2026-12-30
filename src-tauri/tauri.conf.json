@@ -1,7 +1,7 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "TokenMeter",
-  "version": "1.1.1",
+  "version": "2.0.0",
   "identifier": "com.tokenmeter.desktop",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -12,28 +12,19 @@
   "app": {
     "windows": [
       {
-        "label": "main",
-        "title": "TokenMeter",
-        "width": 1180,
-        "height": 824,
-        "minWidth": 900,
-        "minHeight": 640,
-        "center": true,
-        "visible": false
-      },
-      {
         "label": "widget",
-        "title": "TokenMeter Widget",
-        "url": "index.html?widget",
-        "width": 330,
-        "height": 444,
-        "minWidth": 310,
-        "minHeight": 430,
+        "title": "TokenMeter",
+        "url": "index.html",
+        "width": 392,
+        "height": 600,
+        "minWidth": 300,
+        "minHeight": 112,
         "transparent": true,
         "decorations": false,
         "skipTaskbar": true,
         "resizable": true,
         "shadow": false,
+        "center": true,
         "visible": false
       }
     ],

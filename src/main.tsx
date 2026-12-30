@@ -3,16 +3,13 @@ import { createRoot } from "react-dom/client";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
-  Activity,
-  ArrowLeft,
-  ChartPie,
   ChevronDown,
   CloudOff,
-  FlaskConical,
   Layers3,
   LayoutDashboard,
-  Monitor,
-  PanelsTopLeft,
+  Maximize2,
+  Minimize2,
+  Pin,
   RefreshCw,
   Settings2,
   X,
@@ -20,21 +17,20 @@ import {
 import {
   Config,
   defaults,
-  Info,
-  Summary,
+  emptySummary,
   format,
-  names,
-  preview,
-  ranges,
+  Info,
+  percent,
+  short,
+  Summary,
 } from "./data";
-import { Button, Logo, Seg, Theme } from "./ui";
-import { Overview, Details } from "./Usage";
-import { Widget } from "./Widget";
+import { Bar, Logo, ResizeHandles, Seg } from "./ui";
+import { Details, Overview } from "./Usage";
 import { Settings } from "./Settings";
 import "./style.css";
 
-const native = isTauri(),
-  widget = new URLSearchParams(location.search).has("widget");
+const native = isTauri();
+
 const initial: Info = {
   config: defaults,
   autostart: false,
@@ -45,54 +41,62 @@ const initial: Info = {
     rate_source: "",
     rate_updated: "",
     scan_summary: "",
+    scan_roots: [],
     error: "",
     logs: [],
   },
 };
-const pages = [
-  { label: "总览", title: "用量总览", icon: LayoutDashboard },
-  { label: "明细", title: "用量明细", icon: Layers3 },
-  { label: "预算与设置", title: "预算与设置", icon: Settings2 },
+
+const tabs = [
+  { label: "总览", icon: LayoutDashboard },
+  { label: "明细", icon: Layers3 },
+  { label: "设置", icon: Settings2 },
 ];
+
 const getReport = (
   range: string,
   env: string,
   provider: string,
   refresh = false,
 ) => invoke<Summary>("report", { range, env, provider, refresh });
+
 function App() {
-  const [info, setInfo] = useState<Info>(initial),
-    cfg = info.config,
+  const [info, setInfo] = useState<Info>(initial);
+  const cfg = info.config,
     status = info.status;
-  const [ready, setReady] = useState(!native),
-    [page, setPage] = useState(0),
-    [demo, setDemo] = useState(!native);
-  const [range, setRange] = useState(widget ? "90d" : "7d"),
-    [cost, setCost] = useState(false);
-  const [selection, choose] = useState(""),
-    env = selection || cfg.env;
-  const [provider, select] = useState("all"),
-    [envs, setEnvs] = useState<string[]>([]);
-  const [s, setSummary] = useState<Summary>(),
-    [rev, update] = useState(0);
-  const [error, warn] = useState(""),
-    [fallback, setFallback] = useState(""),
-    [loading, setLoading] = useState(false);
+  const [ready, setReady] = useState(!native);
+  const [page, setPage] = useState(0);
+  const [range, setRange] = useState("7d");
+  const [cost, setCost] = useState(false);
+  const [selection, choose] = useState("");
+  const env = selection || cfg.env;
+  const [provider, select] = useState("all");
+  const [envs, setEnvs] = useState<string[]>([]);
+  const [s, setSummary] = useState<Summary>(() =>
+    emptySummary(defaults.env, defaults.rate),
+  );
+  const [rev, update] = useState(0);
+  const [error, warn] = useState("");
+  const [fallback, setFallback] = useState("");
+  const [loading, setLoading] = useState(false);
+  const [winHeight, setWinHeight] = useState(() => window.innerHeight);
   const force = useRef(false);
-  const busy = !demo && (loading || status.busy);
+  const bodyRef = useRef<HTMLDivElement>(null);
+
+  const busy = loading || status.busy;
   const reload = () => update((v) => v + 1);
+
+  const scan = (full: boolean) => {
+    if (native) invoke("scan", { full }).catch((e) => warn(String(e)));
+  };
+
   const refresh = () => {
-    if (demo) {
-      reload();
-      return;
-    }
+    if (!native) return;
     force.current = env !== cfg.env;
     if (force.current) reload();
     scan(false);
   };
-  const scan = (full: boolean) => {
-    if (native) invoke("scan", { full }).catch((e) => warn(String(e)));
-  };
+
   async function save(config: Config, token = "") {
     if (native) await invoke("configure", { config, token });
     setInfo((old) => ({ ...old, config }));
@@ -103,20 +107,25 @@ function App() {
     }
     if (cfg.rate !== config.rate) reload();
   }
+
   const action = (name: string) => {
-    if (!native) {
-      warn("请在 Windows 桌面应用中使用此功能");
-      return;
-    }
+    if (!native) return;
     invoke("action", { name }).catch((e) => warn(String(e)));
   };
+
+  useEffect(() => {
+    const onResize = () => setWinHeight(window.innerHeight);
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+
   useEffect(() => {
     if (!native) return;
-    async function fetchInfo(refresh: boolean) {
+    async function fetchInfo(shouldReload: boolean) {
       try {
         setInfo(await invoke<Info>("info"));
         setReady(true);
-        if (refresh) reload();
+        if (shouldReload) reload();
       } catch (e) {
         warn(String(e));
       }
@@ -127,6 +136,7 @@ function App() {
       off.then((f) => f());
     };
   }, []);
+
   useEffect(() => {
     const media = matchMedia("(prefers-color-scheme: dark)");
     const apply = () =>
@@ -138,8 +148,9 @@ function App() {
     media.addEventListener("change", apply);
     return () => media.removeEventListener("change", apply);
   }, [cfg.theme]);
+
   useEffect(() => {
-    if (!cfg.server || demo || widget || env !== cfg.env) return;
+    if (!native || !cfg.server || env !== cfg.env) return;
     let current = true;
     getReport("24h", "all", "all")
       .then((d) => {
@@ -149,29 +160,31 @@ function App() {
     return () => {
       current = false;
     };
-  }, [cfg.server, cfg.env, demo, env, status.last_sync]);
+  }, [cfg.server, cfg.env, env, status.last_sync]);
+
   const filter = page === 2 ? "all" : provider;
   useEffect(() => {
     if (!ready) return;
+    if (!native) {
+      setSummary(emptySummary(env, cfg.rate));
+      return;
+    }
     let active = true;
-    const refresh = force.current;
+    const isForce = force.current;
     force.current = false;
     async function load() {
       setLoading(true);
       try {
         let d: Summary,
           reason = "";
-        if (demo) d = preview(range, filter, env);
-        else {
-          try {
-            if (env !== cfg.env && !cfg.server) throw Error("请先配置服务器");
-            d = await getReport(range, env, filter, refresh);
-            if (env !== cfg.env) setEnvs(d.filters.envs);
-          } catch (e) {
-            if (env === cfg.env) throw e;
-            reason = String(e);
-            d = await getReport(range, cfg.env, filter);
-          }
+        try {
+          if (env !== cfg.env && !cfg.server) throw Error("请先在设置中配置服务器");
+          d = await getReport(range, env, filter, isForce);
+          if (env !== cfg.env) setEnvs(d.filters.envs);
+        } catch (e) {
+          if (env === cfg.env) throw e;
+          reason = String(e);
+          d = await getReport(range, cfg.env, filter);
         }
         if (active) {
           setSummary(d);
@@ -187,58 +200,120 @@ function App() {
     return () => {
       active = false;
     };
-  }, [range, env, cfg.env, cfg.server, filter, rev, demo, ready]);
-  const switchDemo = () => {
-    setDemo((v) => !v);
-    choose("");
-    select("all");
-    setPage(0);
-    warn("");
-    setSummary(undefined);
-  };
-  if (!s) return <div className="loading">{error || "正在读取用量…"}</div>;
-  const activeRate = demo
-    ? s.usd_cny_rate
-    : cfg.auto_rate
+  }, [range, env, cfg.env, cfg.server, cfg.rate, filter, rev, ready]);
+
+  const activeRate = cfg.auto_rate
+    ? cfg.rate
+    : s.env === cfg.env
       ? cfg.rate
-      : s.env === cfg.env
-        ? cfg.rate
-        : s.usd_cny_rate;
+      : s.usd_cny_rate;
   const fmt = format(cfg, activeRate, cost);
-  if (widget)
-    return (
-      <Widget
-        {...{ s, fmt, cfg, env, choose, action, refresh, busy }}
-        notice={
-          demo ? "演示" : fallback ? "仅本机" : status.error ? "同步异常" : ""
-        }
-      />
+
+  const toggleCurrency = () =>
+    save({ ...cfg, currency: cfg.currency === "USD" ? "CNY" : "USD" }).catch(
+      (e) => warn(String(e)),
     );
-  const options = [
-    ...new Set([
-      cfg.env,
-      "all",
-      ...(demo ? ["demo-lab"] : cfg.server ? envs : []),
-    ]),
-  ];
-  const option = (id: string) =>
+
+  const options = [...new Set([cfg.env, "all", ...(cfg.server ? envs : [])])];
+  const optionLabel = (id: string) =>
     id === cfg.env ? "本机 · " + cfg.env : id === "all" ? "全部设备" : id;
-  const setConfig = (c: Partial<Config>) =>
-    save({ ...cfg, ...c }).catch((e) => warn(String(e)));
+
+  const isMini = winHeight < 220;
+  const b = s.budget_metrics;
+  const monthRatio = cfg.monthly ? b.month_cost_usd / cfg.monthly : 0;
   const notice =
-    error ||
-    (fallback ? "已回退至本机数据 · " + fallback : !demo ? status.error : "");
-  return (
-    <div className="shell">
-      <aside>
-        <div className="brand">
+    error || (fallback ? "已回退至本机 · " + fallback : status.error);
+
+  if (isMini) {
+    return (
+      <div className="widget-app mini-mode" style={{ opacity: cfg.opacity }}>
+        <ResizeHandles />
+        <header className="w-head" data-tauri-drag-region>
           <Logo />
-          TokenMeter
+          <Seg
+            opts={{ [cfg.env]: "本机", all: "全部" }}
+            value={env}
+            onChange={(v) => {
+              choose(v);
+              select("all");
+            }}
+            label="设备"
+          />
+          <div className="ml-auto flex items-center gap-0.5">
+            <button
+              className={"icon-btn " + (cfg.top ? "active" : "")}
+              title={cfg.top ? "取消置顶" : "置顶浮窗"}
+              onClick={() => action("pin")}
+            >
+              <Pin size={13} />
+            </button>
+            <button
+              className="icon-btn"
+              title="展开完整小组件"
+              onClick={() => action("expand")}
+            >
+              <Maximize2 size={13} />
+            </button>
+            <button
+              className="icon-btn"
+              title="刷新"
+              disabled={busy}
+              onClick={refresh}
+            >
+              <RefreshCw size={13} className={busy ? "animate-spin" : ""} />
+            </button>
+            <button
+              className="icon-btn"
+              title="隐藏至托盘"
+              onClick={() => action("hide")}
+            >
+              <X size={14} />
+            </button>
+          </div>
+        </header>
+        <div className="mini-body">
+          <div className="flex items-baseline justify-between gap-2">
+            <strong title={b.today_tokens.toLocaleString("en-US")}>
+              {short(b.today_tokens)}
+            </strong>
+            <button
+              className="accent-btn"
+              title="点击切换 USD / CNY"
+              onClick={toggleCurrency}
+            >
+              {fmt.money(b.today_cost_usd)}
+            </button>
+          </div>
+          <div className="flex items-center justify-between text-[11px] muted mt-1">
+            <span>本月 {short(b.month_tokens)}</span>
+            <span>
+              {fmt.money(b.month_cost_usd)}
+              {cfg.monthly ? ` / ${percent(monthRatio)}` : ""}
+            </span>
+          </div>
+          <div className="mt-1.5">
+            <Bar
+              ratio={monthRatio}
+              color={
+                cfg.monthly && b.month_cost_usd > cfg.monthly
+                  ? "#e24545"
+                  : "var(--accent)"
+              }
+            />
+          </div>
         </div>
-        <label className="device">
-          <Monitor size={17} />
-          <span className="truncate">{option(env)}</span>
-          <ChevronDown size={14} className="ml-auto" />
+      </div>
+    );
+  }
+
+  return (
+    <div className="widget-app" style={{ opacity: cfg.opacity }}>
+      <ResizeHandles />
+      <header className="w-head" data-tauri-drag-region>
+        <Logo />
+        <label className="device-pick">
+          <span className="truncate">{optionLabel(env)}</span>
+          <ChevronDown size={13} className="shrink-0 muted" />
           <select
             aria-label="设备"
             value={env}
@@ -249,161 +324,121 @@ function App() {
           >
             {options.map((id) => (
               <option key={id} value={id}>
-                {option(id)}
+                {optionLabel(id)}
               </option>
             ))}
           </select>
         </label>
-        <nav>
-          {pages.map(({ icon: Icon, label }, i) => (
-            <button
-              key={i}
-              aria-current={page === i ? "page" : undefined}
-              onClick={() => {
-                setPage(i);
-                document.querySelector("main")?.scrollTo(0, 0);
-              }}
-            >
-              <Icon size={18} />
-              {label}
-            </button>
-          ))}
-        </nav>
-        <div className="mt-auto space-y-1">
+        <div className="ml-auto flex items-center gap-0.5">
           <button
-            className="side-link"
-            onClick={() => action(cfg.widget ? "hide" : "show")}
+            className="icon-btn currency-btn"
+            title="切换 USD / CNY"
+            onClick={toggleCurrency}
           >
-            <PanelsTopLeft size={17} />
-            {cfg.widget ? "隐藏" : "显示"}小组件
+            {cfg.currency}
           </button>
-          {native && (
-            <button className="side-link" onClick={switchDemo}>
-              {demo ? <ArrowLeft size={17} /> : <FlaskConical size={17} />}
-              {demo ? "退出演示" : "预览演示数据"}
-            </button>
-          )}
-          <div className="side-status">
-            <div className="flex items-center gap-2">
-              <i className={"dot " + (notice ? "warning" : "")} />
-              {demo
-                ? "离线演示"
-                : busy
-                  ? "正在更新"
-                  : status.error
-                    ? "同步异常"
-                    : cfg.server
-                      ? "已配置同步"
-                      : "本机模式"}
-            </div>
-            <small>
-              {demo
-                ? "模拟数据 · 不上报"
-                : status.last_scan
-                  ? "扫描于 " + status.last_scan.slice(-8)
-                  : "等待首次扫描"}
-            </small>
-          </div>
-          <Theme value={cfg.theme} set={(theme) => setConfig({ theme })} />
+          <button
+            className={"icon-btn " + (cfg.top ? "active" : "")}
+            title={cfg.top ? "取消置顶" : "置顶浮窗"}
+            onClick={() => action("pin")}
+          >
+            <Pin size={13} />
+          </button>
+          <button
+            className="icon-btn"
+            title="折叠为极简条"
+            onClick={() => action("compact")}
+          >
+            <Minimize2 size={13} />
+          </button>
+          <button
+            className="icon-btn"
+            title="刷新并同步"
+            disabled={busy}
+            onClick={refresh}
+          >
+            <RefreshCw size={13} className={busy ? "animate-spin" : ""} />
+          </button>
+          <button
+            className="icon-btn"
+            title="隐藏至托盘"
+            onClick={() => action("hide")}
+          >
+            <X size={14} />
+          </button>
         </div>
-      </aside>
-      <main>
-        <div className="content">
-          <header className="flex items-center justify-between gap-3">
-            <div className="flex items-center gap-3">
-              <h1>{pages[page].title}</h1>
-              {demo && (
-                <span className="badge">
-                  <FlaskConical size={13} />
-                  演示
-                </span>
-              )}
-            </div>
-            <div className="flex items-center gap-3">
-              <Seg
-                label="货币"
-                opts={{ USD: "USD", CNY: "CNY" }}
-                value={cfg.currency}
-                onChange={(currency) => setConfig({ currency })}
-              />
-              <Button title="刷新用量" disabled={busy} onClick={refresh}>
-                <RefreshCw size={15} className={busy ? "animate-spin" : ""} />
-                {busy ? "更新中" : "刷新"}
-              </Button>
-            </div>
-          </header>
-          {notice && (
-            <div className="notice">
-              <CloudOff size={16} />
+      </header>
+
+      <nav className="w-tabs" aria-label="视图">
+        {tabs.map(({ icon: Icon, label }, i) => (
+          <button
+            key={label}
+            aria-current={page === i ? "page" : undefined}
+            onClick={() => {
+              setPage(i);
+              bodyRef.current?.scrollTo(0, 0);
+            }}
+          >
+            <Icon size={14} />
+            {label}
+            {i === 2 && status.error && <i className="tab-dot" />}
+          </button>
+        ))}
+      </nav>
+
+      <div ref={bodyRef} className="w-body">
+        {notice && (
+          <div className="notice mb-3">
+            <CloudOff size={14} className="shrink-0" />
+            <span className="min-w-0 flex-1 truncate" title={notice}>
               {notice}
-              {error ? (
-                <button onClick={() => warn("")}>
-                  <X size={15} />
-                </button>
-              ) : (
-                <button onClick={() => setPage(2)}>设置</button>
-              )}
-            </div>
-          )}
-          {page !== 2 ? (
-            <>
-              <div className="tools">
-                <Seg
-                  label="时段"
-                  opts={ranges}
-                  value={range}
-                  onChange={setRange}
-                />
-                {provider !== "all" && (
-                  <Button className="flat" onClick={() => select("all")}>
-                    {names[provider] || provider}
-                    <X size={12} />
-                  </Button>
-                )}
-                <div className="ml-auto">
-                  <Seg
-                    label="指标"
-                    value={cost ? "cost" : "token"}
-                    opts={{ token: "Token", cost: "费用" }}
-                    onChange={(v) => setCost(v === "cost")}
-                  />
-                </div>
-              </div>
-              {!s.headline.total_tokens && !demo && !busy && (
-                <div className="notice">
-                  <Activity size={16} />
-                  当前范围内暂无用量。
-                  <button onClick={switchDemo}>预览演示数据</button>
-                </div>
-              )}
-              {page === 0 ? (
-                <Overview {...{ s, fmt, select }} />
-              ) : (
-                <Details {...{ s, fmt }} />
-              )}
-              <footer>
-                <ChartPie size={13} />{" "}
-                {demo
-                  ? "模拟用量"
-                  : s.env === cfg.env
-                    ? "本机统计"
-                    : "服务器统计"}{" "}
-                · UTC+8
-                <span className="ml-auto">
-                  1 USD ≈ {activeRate} CNY
-                  {!demo && cfg.auto_rate && status.rate_updated
-                    ? " · 实时"
-                    : ""}
-                </span>
-              </footer>
-            </>
-          ) : (
-            <Settings {...{ info, s, fmt, save, action, scan, native, demo }} />
-          )}
-        </div>
-      </main>
+            </span>
+            {error ? (
+              <button onClick={() => warn("")}>
+                <X size={13} />
+              </button>
+            ) : (
+              <button onClick={() => setPage(2)}>设置</button>
+            )}
+          </div>
+        )}
+
+        {page === 0 ? (
+          <Overview
+            {...{
+              s,
+              fmt,
+              cfg,
+              range,
+              setRange,
+              cost,
+              setCost,
+              provider,
+              select,
+            }}
+            openSettings={() => setPage(2)}
+            scanSummary={status.scan_summary}
+          />
+        ) : page === 1 ? (
+          <Details {...{ s, fmt, range, setRange, cost, setCost }} />
+        ) : (
+          <Settings {...{ info, s, fmt, save, action, scan, native }} />
+        )}
+      </div>
+
+      <footer className="w-foot">
+        <span className="flex items-center gap-1.5 truncate">
+          <i className={"dot " + (notice ? "warning" : "")} />
+          {s.env === cfg.env ? "本机" : "服务器"}
+          {status.last_scan ? " · " + status.last_scan.slice(-8) : ""}
+        </span>
+        <span className="ml-auto shrink-0">
+          1 USD ≈ {activeRate} CNY
+          {cfg.auto_rate && status.rate_updated ? " · 实时" : ""}
+        </span>
+      </footer>
     </div>
   );
 }
-if (widget) document.documentElement.classList.add("floating");
+
 createRoot(document.getElementById("root")!).render(<App />);
