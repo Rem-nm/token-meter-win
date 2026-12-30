@@ -96,6 +96,68 @@ pub struct Discovery {
     pub failed_prefixes: Vec<PathBuf>,
 }
 
+fn join_parts(base: &Path, parts: &[&str]) -> PathBuf {
+    let mut p = base.to_path_buf();
+    for part in parts {
+        p.push(part);
+    }
+    p
+}
+
+fn is_zstd_path(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("zst") || e.eq_ignore_ascii_case("zstd"))
+}
+
+fn is_jsonl_or_zstd(name: &str) -> bool {
+    name.ends_with(".jsonl") || name.ends_with(".jsonl.zst") || name.ends_with(".jsonl.zstd")
+}
+
+pub(crate) fn transcript_base_key(path: &Path) -> PathBuf {
+    if is_zstd_path(path) {
+        path.with_extension("")
+    } else {
+        path.to_path_buf()
+    }
+}
+
+fn transcript_rank(path: &Path) -> u8 {
+    match path.extension().and_then(|e| e.to_str()) {
+        Some(e) if e.eq_ignore_ascii_case("jsonl") => 0,
+        Some(e) if e.eq_ignore_ascii_case("zst") => 1,
+        Some(e) if e.eq_ignore_ascii_case("zstd") => 2,
+        _ => 3,
+    }
+}
+
+fn dedup_compressed_siblings(files: &mut BTreeMap<PathBuf, Provider>) {
+    let mut best: BTreeMap<(Provider, PathBuf), (u8, PathBuf)> = BTreeMap::new();
+    let mut drop = vec![];
+    for (path, &provider) in files.iter() {
+        if !matches!(provider, Provider::Codex | Provider::ClaudeCode) {
+            continue;
+        }
+        let key = (provider, transcript_base_key(path));
+        let rank = transcript_rank(path);
+        match best.get_mut(&key) {
+            Some((best_rank, best_path)) => {
+                if rank < *best_rank {
+                    drop.push(std::mem::replace(best_path, path.clone()));
+                    *best_rank = rank;
+                } else {
+                    drop.push(path.clone());
+                }
+            }
+            None => {
+                best.insert(key, (rank, path.clone()));
+            }
+        }
+    }
+    for p in drop {
+        files.remove(&p);
+    }
+}
+
 fn candidate_roots(
     home: &Path,
     appdata: &Path,
@@ -105,21 +167,41 @@ fn candidate_roots(
     use Provider::*;
     let mut failed_prefixes = vec![];
     let mut roots: Vec<(PathBuf, Provider, bool)> = vec![
-        (home.join(".gemini/antigravity-cli/brain"), Antigravity, false),
-        (home.join(".gemini/antigravity/brain"), Antigravity, false),
+        (
+            join_parts(home, &[".gemini", "antigravity-cli", "brain"]),
+            Antigravity,
+            false,
+        ),
+        (
+            join_parts(home, &[".gemini", "antigravity", "brain"]),
+            Antigravity,
+            false,
+        ),
         (appdata.join("Antigravity"), Antigravity, true),
-        (home.join(".codex/sessions"), Codex, false),
-        (home.join(".codex/archived_sessions"), Codex, false),
-        (appdata.join("Codex/sessions"), Codex, false),
-        (appdata.join("Codex/archived_sessions"), Codex, false),
-        (home.join(".claude/projects"), ClaudeCode, false),
-        (home.join(".dsh/sessions"), Dsh, false),
+        (join_parts(home, &[".codex", "sessions"]), Codex, false),
+        (
+            join_parts(home, &[".codex", "archived_sessions"]),
+            Codex,
+            false,
+        ),
+        (join_parts(appdata, &["Codex", "sessions"]), Codex, false),
+        (
+            join_parts(appdata, &["Codex", "archived_sessions"]),
+            Codex,
+            false,
+        ),
+        (
+            join_parts(home, &[".claude", "projects"]),
+            ClaudeCode,
+            false,
+        ),
+        (join_parts(home, &[".dsh", "sessions"]), Dsh, false),
     ];
     if let Some(base) = &env.codex_home {
         roots.push((base.join("sessions"), Codex, false));
         roots.push((base.join("archived_sessions"), Codex, false));
     }
-    let mut local_bases = vec![home.join("AppData/Local")];
+    let mut local_bases = vec![join_parts(home, &["AppData", "Local"])];
     if let Some(p) = &env.local_appdata {
         if !local_bases.contains(p) {
             local_bases.push(p.clone());
@@ -143,16 +225,16 @@ fn candidate_roots(
                     {
                         let pkg = entry.path();
                         for sub in [
-                            "LocalCache/Local/.codex",
-                            "LocalCache/Roaming/.codex",
-                            "LocalCache/UserProfile/.codex",
-                            "LocalCache/.codex",
-                            "LocalState/.codex",
-                            "LocalState",
-                            "LocalCache/Local/Codex",
-                            "LocalCache/Roaming/Codex",
+                            &["LocalCache", "Local", ".codex"][..],
+                            &["LocalCache", "Roaming", ".codex"][..],
+                            &["LocalCache", "UserProfile", ".codex"][..],
+                            &["LocalCache", ".codex"][..],
+                            &["LocalState", ".codex"][..],
+                            &["LocalState"][..],
+                            &["LocalCache", "Local", "Codex"][..],
+                            &["LocalCache", "Roaming", "Codex"][..],
                         ] {
-                            let c = pkg.join(sub);
+                            let c = join_parts(&pkg, sub);
                             roots.push((c.join("sessions"), Codex, false));
                             roots.push((c.join("archived_sessions"), Codex, false));
                         }
@@ -245,7 +327,7 @@ pub fn discover_with_diagnostics(
 ) -> Result<Discovery> {
     use Provider::*;
     let mut files = BTreeMap::new();
-    let mut hits = vec![];
+    let mut root_files: Vec<(PathBuf, Provider, Vec<PathBuf>)> = vec![];
     let mut seen_roots = BTreeSet::new();
     let (roots, mut failed_prefixes) = candidate_roots(home, appdata, env, extra_codex);
     for (root, provider, skip_cache) in roots {
@@ -261,7 +343,7 @@ pub fn discover_with_diagnostics(
         if !seen_roots.insert((key, provider)) {
             continue;
         }
-        let mut count = 0usize;
+        let mut matched = vec![];
         let walker = WalkDir::new(&root)
             .follow_root_links(false)
             .into_iter()
@@ -290,18 +372,24 @@ pub fn discover_with_diagnostics(
                 Dsh => [".jsonl", ".zst", ".zstd"]
                     .iter()
                     .any(|ext| name.ends_with(ext)),
-                _ => name.ends_with(".jsonl"),
+                Codex | ClaudeCode => is_jsonl_or_zstd(&name),
             } {
-                files.insert(path.to_owned(), provider);
-                count += 1;
+                let owned = path.to_owned();
+                files.insert(owned.clone(), provider);
+                matched.push(owned);
             }
         }
-        hits.push(RootHit {
+        root_files.push((root, provider, matched));
+    }
+    dedup_compressed_siblings(&mut files);
+    let hits = root_files
+        .into_iter()
+        .map(|(root, provider, matched)| RootHit {
             path: root.to_string_lossy().into_owned(),
             provider,
-            files: count,
-        });
-    }
+            files: matched.into_iter().filter(|p| files.contains_key(p)).count(),
+        })
+        .collect();
     Ok(Discovery {
         files,
         roots: hits,
@@ -386,21 +474,26 @@ fn event(
 
 pub fn parse(path: &Path, provider: Provider) -> Result<Vec<Bucket>> {
     let file = File::open(path)?;
-    let source: Box<dyn Read> = if provider == Provider::Dsh
-        && path
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("zst") || e.eq_ignore_ascii_case("zstd"))
-    {
-        Box::new(zstd::Decoder::new(file)?)
-    } else {
-        Box::new(file)
-    };
-    let stem = path
+    let source: Box<dyn Read> =
+        if matches!(provider, Provider::Dsh | Provider::Codex | Provider::ClaudeCode)
+            && is_zstd_path(path)
+        {
+            Box::new(zstd::Decoder::new(file)?)
+        } else {
+            Box::new(file)
+        };
+    let raw_stem = path
         .file_stem()
         .and_then(|v| v.to_str())
         .unwrap_or_default();
+    let stem = if is_zstd_path(path) && raw_stem.to_ascii_lowercase().ends_with(".jsonl") {
+        &raw_stem[..raw_stem.len() - 6]
+    } else {
+        raw_stem
+    };
     let mut session = stem.to_owned();
     let mut model = String::from("codex-unknown");
+    let mut model_from_turn = false;
     let mut prev: Option<[u64; 6]> = None;
     let mut codex_events = 0usize;
     let mut codex_records: Vec<Bucket> = vec![];
@@ -465,7 +558,19 @@ pub fn parse(path: &Path, provider: Provider) -> Result<Vec<Bucket>> {
                 };
                 session = name(sid, &session).into();
             }
-            (Provider::Codex, "turn_context") => model = name(&p["model"], "codex-unknown").into(),
+            (Provider::Codex, "world_state") if !model_from_turn => {
+                let ws_model = name(&p["state"]["model"], "");
+                if !ws_model.is_empty() {
+                    model = ws_model.into();
+                }
+            }
+            (Provider::Codex, "turn_context") => {
+                let turn_model = name(&p["model"], "");
+                if !turn_model.is_empty() {
+                    model = turn_model.into();
+                    model_from_turn = true;
+                }
+            }
             (Provider::Codex, "token_usage_record") => {
                 let u = &p["usage"];
                 let Some(ts) = utc(&r["timestamp"]) else {
@@ -498,6 +603,11 @@ pub fn parse(path: &Path, provider: Provider) -> Result<Vec<Bucket>> {
             }
             (Provider::Codex, "event_msg") if p["type"] == "token_count" => {
                 let info = &p["info"];
+                let ev_model = [&info["model"], &info["model_name"], &info["model_info"]["slug"], &p["model"]]
+                    .into_iter()
+                    .map(|v| name(v, ""))
+                    .find(|s| !s.is_empty())
+                    .unwrap_or(&model);
                 let (total, last) = (&info["total_token_usage"], &info["last_token_usage"]);
                 // Even an undated sample advances the cumulative baseline.
                 let delta = if nonempty(total) {
@@ -526,7 +636,7 @@ pub fn parse(path: &Path, provider: Provider) -> Result<Vec<Bucket>> {
                         provider,
                         ts,
                         &session,
-                        &model,
+                        ev_model,
                         [
                             input.saturating_sub(read),
                             read,

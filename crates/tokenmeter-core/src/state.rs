@@ -18,7 +18,7 @@ pub fn save_json(path: &Path, value: &impl Serialize) -> Result<()> {
     Ok(())
 }
 
-const PARSER_VERSION: u32 = 2;
+const PARSER_VERSION: u32 = 3;
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Snapshot {
@@ -133,12 +133,27 @@ impl State {
         let mut discovered = BTreeMap::new();
         let mut skipped = vec![];
         let discovery = discover_with_diagnostics(home, appdata, env, extra_codex)?;
+        let preserve_prev = |old_files: &BTreeMap<PathBuf, Snapshot>,
+                             next: &mut BTreeMap<PathBuf, Snapshot>,
+                             path: &Path,
+                             provider: Provider| {
+            if let Some(old) = old_files.get(path) {
+                next.insert(path.to_path_buf(), old.clone());
+                return;
+            }
+            if matches!(provider, Provider::Codex | Provider::ClaudeCode) {
+                let base = collect::transcript_base_key(path);
+                if let Some((sib_path, sib_snap)) = old_files.iter().find(|(p, s)| {
+                    s.provider == provider && collect::transcript_base_key(p) == base
+                }) {
+                    next.insert(sib_path.clone(), sib_snap.clone());
+                }
+            }
+        };
         for (path, provider) in &discovery.files {
             *discovered.entry(*provider).or_insert(0) += 1;
             let Ok((mtime_ns, size)) = stamp(path) else {
-                if let Some(old) = self.files.get(path) {
-                    next.insert(path.clone(), old.clone());
-                }
+                preserve_prev(&self.files, &mut next, path, *provider);
                 skipped.push(
                     path.file_name()
                         .and_then(|s| s.to_str())
@@ -176,9 +191,7 @@ impl State {
                     );
                 }
                 Err(_) => {
-                    if let Some(old) = self.files.get(path) {
-                        next.insert(path.clone(), old.clone());
-                    }
+                    preserve_prev(&self.files, &mut next, path, *provider);
                     skipped.push(
                         path.file_name()
                             .and_then(|s| s.to_str())

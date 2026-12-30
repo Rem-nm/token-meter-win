@@ -678,3 +678,63 @@ fn failed_directory_access_preserves_snapshots_without_zero_deletion() {
     assert!(!second.skipped.is_empty());
     assert!(log.to_string_lossy().contains("run.jsonl"));
 }
+
+#[test]
+fn codex_zstd_rollout_dedup_and_world_state_model() {
+    let t = tempfile::tempdir().unwrap();
+    let home = t.path();
+    // 1) Compressed Codex rollout whose model is only in `world_state` (plus empty turn_context).
+    write(
+        home,
+        ".codex/sessions/2026/12/30/rollout-2026-12-30T10-00-00-ws.jsonl.zst",
+        &[
+            json!({"type": "world_state", "payload": {"full": true, "state": {"model": "gpt-6.3-astra"}}}),
+            json!({"type": "turn_context", "payload": {"model": ""}}),
+            sample(1, 1),
+        ],
+    );
+    // 2) Sibling pair `.jsonl` + `.jsonl.zst` + `.jsonl.zstd` must be deduplicated (counted once).
+    write(home, ".codex/sessions/2026/12/30/dup.jsonl", &codex());
+    write(home, ".codex/sessions/2026/12/30/dup.jsonl.zst", &codex());
+    write(home, ".codex/sessions/2026/12/30/dup.jsonl.zstd", &codex());
+    // 2b) Compressed-only pair `.jsonl.zst` + `.jsonl.zstd` must also be deduplicated.
+    write(home, ".codex/sessions/2026/12/30/onlyz.jsonl.zst", &codex());
+    write(home, ".codex/sessions/2026/12/30/onlyz.jsonl.zstd", &codex());
+    // 3) Compressed Claude Code transcript `.jsonl.zst`.
+    write(home, ".claude/projects/demo/chat.jsonl.zst", &claude());
+
+    let mut state = State::default();
+    let report = state
+        .scan_resilient(home, home, &EnvDirs::default(), &[], true)
+        .unwrap();
+    assert_eq!(report.discovered.get(&Provider::Codex), Some(&3));
+    assert_eq!(report.discovered.get(&Provider::ClaudeCode), Some(&1));
+    assert_eq!(
+        report
+            .roots
+            .iter()
+            .find(|r| r.provider == Provider::Codex)
+            .unwrap()
+            .files,
+        3
+    );
+
+    let ws = report
+        .rows
+        .iter()
+        .find(|b| b.key.model == "gpt-6.3-astra")
+        .unwrap();
+    assert_eq!(ws.counts.uncached_input, 6);
+    assert_eq!(ws.counts.cache_read, 4);
+    assert!(ws
+        .counts
+        .session_ids
+        .contains("rollout-2026-12-30T10-00-00-ws"));
+
+    let dup = report
+        .rows
+        .iter()
+        .find(|b| b.key.provider == Provider::Codex && b.key.model == "gpt-6")
+        .unwrap();
+    assert_eq!(dup.counts.requests, 10);
+}
